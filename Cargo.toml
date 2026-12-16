@@ -1,0 +1,64 @@
+[package]
+name = "winx"
+version = "0.1.0"
+edition = "2021"
+description = "WinX — Windows 顶部灵动岛：纯 Rust / Win32 / Direct2D 原生桌面应用"
+license = "MIT"
+authors = ["Super-J"]
+
+[lib]
+name = "winx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "winx"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "default-tls",
+] }
+winx-ui = { path = "crates/winx-ui" }
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-future = "0.3"
+
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/winx-ui",
+]
+
+[profile.release]
+panic = "abort"
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+debug = false

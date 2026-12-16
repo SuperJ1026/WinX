@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Logs / local diagnostics
+*.log
+/logs/
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.suo
+*.swp
+
+# Local preview output (committed previews live in docs/preview)
+/winx-previews/
+
+!.vscode/settings.json
