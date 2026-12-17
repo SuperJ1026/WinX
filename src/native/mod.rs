@@ -5,6 +5,8 @@ mod app;
 #[cfg(target_os = "windows")]
 mod app_icon;
 #[cfg(target_os = "windows")]
+mod audio;
+#[cfg(target_os = "windows")]
 mod display;
 #[cfg(target_os = "windows")]
 mod douyin_window;

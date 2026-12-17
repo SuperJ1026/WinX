@@ -63,6 +63,7 @@ enum Command {
     Monitor(Option<String>),
     LyricOffset(Option<String>),
     QuickDouyin(Option<String>),
+    AudioSpectrum(Option<String>),
     Settings,
     Media(MediaAction),
     Play,
@@ -201,6 +202,9 @@ fn print_help() {
     println!("    lyrics                          显示当前歌词显示位置");
     println!("    lyrics island|overlay|toggle    灵动岛内 / 独立顶层歌词胶囊 / 切换");
     println!("    offset [毫秒]                   显示/设置歌词偏移校准（正值提前，如 +200）");
+    println!(
+        "    spectrum [on|off|toggle]        显示/开关歌词胶囊与媒体面板的真实音频频谱（默认开启）"
+    );
     println!("    douyin [on|off|toggle|open]     快捷刷抖音开关（默认关闭）或打开应用内抖音窗口");
     println!("  显示");
     println!("    fullscreen [on|off|toggle]      全屏应用/游戏时自动隐藏避让");
@@ -286,6 +290,13 @@ fn parse_command(line: &str) -> Result<Option<Command>, String> {
         } else {
             Some(rest.to_ascii_lowercase())
         }),
+        "spectrum" | "audio-spectrum" | "visualizer" => {
+            Command::AudioSpectrum(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_ascii_lowercase())
+            })
+        }
         "settings" | "setting" | "panel" => Command::Settings,
         "media" => {
             let action = match rest.to_ascii_lowercase().as_str() {
@@ -712,6 +723,7 @@ impl ConsoleState {
             monitor: self.window.monitor_choice(),
             lyric_offset_ms: self.window.lyric_offset_ms(),
             quick_douyin: self.window.quick_douyin_enabled(),
+            show_audio_spectrum: self.window.show_audio_spectrum_enabled(),
         };
         if let Err(error) = crate::settings::save(&self.data_dir, &settings) {
             println!("保存设置失败：{error}");
@@ -749,6 +761,14 @@ impl ConsoleState {
             self.window.lyrics_display_mode().as_str()
         );
         println!("歌词偏移：{:+} ms", self.window.lyric_offset_ms());
+        println!(
+            "音频频谱：{}（audioSpectrum）",
+            if self.window.show_audio_spectrum_enabled() {
+                "开启"
+            } else {
+                "关闭"
+            }
+        );
         println!(
             "快捷刷抖音：{}（quickDouyin）",
             if self.window.quick_douyin_enabled() {
@@ -848,6 +868,7 @@ impl ConsoleState {
             Command::Monitor(arg) => self.apply_monitor(arg),
             Command::LyricOffset(arg) => self.apply_lyric_offset(arg),
             Command::QuickDouyin(arg) => self.apply_quick_douyin(arg),
+            Command::AudioSpectrum(arg) => self.apply_audio_spectrum(arg),
             Command::Settings => match self.window.open_settings_panel() {
                 Ok(()) => println!("已打开 WinX 独立设置面板"),
                 Err(error) => println!("打开设置面板失败：{error}"),
@@ -1027,6 +1048,33 @@ impl ConsoleState {
             }
             _ => println!("用法：douyin [on|off|toggle|open]"),
         }
+    }
+
+    fn apply_audio_spectrum(&mut self, arg: Option<String>) {
+        let Some(arg) = arg else {
+            println!(
+                "当前音频频谱：{}（输入 spectrum on|off|toggle 操作）",
+                if self.window.show_audio_spectrum_enabled() {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            );
+            return;
+        };
+        let current = self.window.show_audio_spectrum_enabled();
+        let next = match arg.trim().to_ascii_lowercase().as_str() {
+            "toggle" => !current,
+            "on" | "true" | "1" | "enable" | "yes" => true,
+            "off" | "false" | "0" | "disable" | "no" => false,
+            other => {
+                println!("未知参数：{other}（可用 on / off / toggle）");
+                return;
+            }
+        };
+        self.window.set_show_audio_spectrum(next);
+        self.persist_settings();
+        println!("音频频谱已{}", if next { "开启" } else { "关闭" });
     }
 
     fn apply_fullscreen(&mut self, arg: Option<String>) {
@@ -1511,6 +1559,14 @@ mod tests {
         assert_eq!(
             parse_command("douyin").unwrap(),
             Some(Command::QuickDouyin(None))
+        );
+        assert_eq!(
+            parse_command("spectrum off").unwrap(),
+            Some(Command::AudioSpectrum(Some("off".to_string())))
+        );
+        assert_eq!(
+            parse_command("spectrum").unwrap(),
+            Some(Command::AudioSpectrum(None))
         );
         assert_eq!(parse_command("settings").unwrap(), Some(Command::Settings));
         assert_eq!(parse_command("panel").unwrap(), Some(Command::Settings));

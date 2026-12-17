@@ -33,7 +33,8 @@ const WINDOW_TITLE: &str = "WinX 灵动岛";
 const TIMER_POLL_ID: usize = 2;
 const TIMER_CLOCK_ID: usize = 3;
 const TIMER_MEDIA_ID: usize = 4;
-const TIMER_MEDIA_INTERVAL: u32 = 80;
+/// 媒体动画定时器：约 30fps 推进真实音频频谱、播放进度与歌词行（WM_TIMER 精度约 10–16ms）。
+const TIMER_MEDIA_INTERVAL: u32 = 33;
 const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FULLSCREEN_INTERVAL: u32 = 500;
 /// 隐藏后仅用于检测屏幕顶部中央“热区”悬停唤出的轻量定时器。
@@ -51,6 +52,7 @@ const WM_APP_THEME_REFRESH: u32 = WM_APP + 6;
 pub(super) const WM_APP_LYRICS_MODE: u32 = WM_APP + 7;
 pub(super) const WM_APP_DISPLAY_SETTINGS: u32 = WM_APP + 8;
 pub(super) const WM_APP_LYRIC_OFFSET: u32 = WM_APP + 9;
+pub(super) const WM_APP_AUDIO_SPECTRUM: u32 = WM_APP + 10;
 /// 贴紧工作区顶部（灵动岛从屏幕顶边“长出来”，不是悬浮卡片）。
 const TOP_MARGIN: f32 = 0.0;
 
@@ -66,6 +68,7 @@ pub struct NativeWindow {
     monitor: Arc<AtomicU8>,
     lyric_offset_ms: Arc<AtomicI32>,
     quick_douyin: Arc<AtomicBool>,
+    show_audio_spectrum: Arc<AtomicBool>,
     island_hwnd: Arc<AtomicIsize>,
     exit_requested: Arc<AtomicBool>,
     standalone: Arc<AtomicBool>,
@@ -86,6 +89,7 @@ impl NativeWindow {
         let monitor = Arc::new(AtomicU8::new(MonitorChoice::default().to_u8()));
         let lyric_offset_ms = Arc::new(AtomicI32::new(0));
         let quick_douyin = Arc::new(AtomicBool::new(false));
+        let show_audio_spectrum = Arc::new(AtomicBool::new(true));
         let island_hwnd = Arc::new(AtomicIsize::new(0));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let standalone = Arc::new(AtomicBool::new(false));
@@ -95,6 +99,7 @@ impl NativeWindow {
             Arc::clone(&monitor),
             Arc::clone(&lyric_offset_ms),
             Arc::clone(&quick_douyin),
+            Arc::clone(&show_audio_spectrum),
             Arc::clone(&island_hwnd),
             Arc::clone(&open),
             crate::settings::standalone_data_dir(),
@@ -111,6 +116,7 @@ impl NativeWindow {
             monitor,
             lyric_offset_ms,
             quick_douyin,
+            show_audio_spectrum,
             island_hwnd,
             exit_requested,
             standalone,
@@ -153,6 +159,7 @@ impl NativeWindow {
         let monitor = Arc::clone(&self.monitor);
         let lyric_offset_ms = Arc::clone(&self.lyric_offset_ms);
         let quick_douyin = Arc::clone(&self.quick_douyin);
+        let show_audio_spectrum = Arc::clone(&self.show_audio_spectrum);
         let island_hwnd = Arc::clone(&self.island_hwnd);
         let settings_panel = self.settings_panel.clone();
         let standalone = self.standalone.load(Ordering::SeqCst);
@@ -175,6 +182,7 @@ impl NativeWindow {
                 monitor,
                 lyric_offset_ms,
                 quick_douyin,
+                show_audio_spectrum,
                 settings_panel,
                 init.hwnd,
                 standalone,
@@ -405,6 +413,28 @@ impl NativeWindow {
         self.settings_panel.set_data_dir(dir);
     }
 
+    /// 是否显示真实音频频谱（默认开启）。
+    pub fn show_audio_spectrum_enabled(&self) -> bool {
+        self.show_audio_spectrum.load(Ordering::SeqCst)
+    }
+
+    /// 开关真实音频频谱显示；已打开的灵动岛会立即同步并重绘。
+    pub fn set_show_audio_spectrum(&self, enabled: bool) -> bool {
+        let previous = self.show_audio_spectrum.swap(enabled, Ordering::SeqCst);
+        let changed = previous != enabled;
+        let guard = self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(window) = guard.as_ref() {
+            window.post(WM_APP_AUDIO_SPECTRUM, usize::from(enabled), 0);
+        }
+        if changed {
+            self.settings_panel.refresh();
+        }
+        changed
+    }
+
     /// 打开（或重新显示）原生独立设置面板。
     pub fn open_settings_panel(&self) -> Result<(), String> {
         self.settings_panel.show()
@@ -507,6 +537,7 @@ struct IslandApp {
     monitor: Arc<AtomicU8>,
     lyric_offset_ms: Arc<AtomicI32>,
     quick_douyin: Arc<AtomicBool>,
+    show_audio_spectrum: Arc<AtomicBool>,
     island_height: Arc<AtomicU32>,
     open_flag: Arc<AtomicBool>,
     expanded_flag: Arc<AtomicBool>,
@@ -539,6 +570,7 @@ impl IslandApp {
         monitor: Arc<AtomicU8>,
         lyric_offset_ms: Arc<AtomicI32>,
         quick_douyin: Arc<AtomicBool>,
+        show_audio_spectrum: Arc<AtomicBool>,
         settings_panel: SettingsPanelHost,
         hwnd: isize,
         standalone: bool,
@@ -549,6 +581,7 @@ impl IslandApp {
         ui.set_lyrics_display_mode(LyricsDisplayMode::from_u8(
             lyrics_display.load(Ordering::SeqCst),
         ));
+        ui.set_show_audio_spectrum(show_audio_spectrum.load(Ordering::SeqCst));
         let offset_ms = lyric_offset_ms.load(Ordering::SeqCst) as i64;
         ui.set_lyric_offset_ms(offset_ms);
         expanded_flag.store(false, Ordering::SeqCst);
@@ -577,6 +610,7 @@ impl IslandApp {
             monitor,
             lyric_offset_ms,
             quick_douyin,
+            show_audio_spectrum,
             island_height,
             open_flag,
             expanded_flag,
@@ -752,8 +786,34 @@ impl IslandApp {
         }
     }
 
+    /// 从 WASAPI 回环分析器读取实时频谱并交给界面；关闭频谱或未在播放时目标归零。
+    fn poll_audio_spectrum(&mut self) {
+        let bands = if self.ui.show_audio_spectrum() && self.ui.is_media_playing() {
+            self.media.spectrum()
+        } else {
+            [0.0; super::audio::SPECTRUM_BANDS]
+        };
+        self.ui.set_audio_spectrum(bands);
+    }
+
+    /// 同步跨线程音频频谱显示开关；返回界面状态是否变化。
+    fn sync_audio_spectrum(&mut self) -> bool {
+        let enabled = self.show_audio_spectrum.load(Ordering::SeqCst);
+        if !self.ui.set_show_audio_spectrum(enabled) {
+            return false;
+        }
+        if enabled {
+            self.poll_audio_spectrum();
+        } else {
+            self.ui
+                .set_audio_spectrum([0.0; super::audio::SPECTRUM_BANDS]);
+        }
+        true
+    }
+
     fn show(&mut self, env: &mut WindowEnv, expand: bool) {
         self.sync_theme();
+        self.sync_audio_spectrum();
         let mode = self.lyrics_mode();
         self.ui.set_lyrics_display_mode(mode);
         self.sync_lyric_offset(env);
@@ -768,6 +828,7 @@ impl IslandApp {
             self.open_flag.store(true, Ordering::SeqCst);
             let snapshot = self.media.snapshot();
             self.ui.set_media(snapshot.clone());
+            self.poll_audio_spectrum();
             if was_hiding {
                 // 隐藏滑出途中重新显示：从当前位置弹回，避免生硬地重新从顶部滑入。
                 self.ui.cancel_hide();
@@ -1034,6 +1095,7 @@ impl LayeredApp for IslandApp {
             return false;
         }
         let theme_changed = self.sync_theme();
+        let spectrum_changed = self.sync_audio_spectrum();
         let dt = ((elapsed_ms / 1000.0) as f32).clamp(0.0, 0.05);
         let active = self.ui.step(dt);
         if self.hiding {
@@ -1048,7 +1110,7 @@ impl LayeredApp for IslandApp {
         self.update_island_height();
         self.update_poll_timer(env);
         self.update_media_timer(env);
-        active || theme_changed || mode_changed
+        active || theme_changed || mode_changed || spectrum_changed
     }
 
     fn hit_test(&self, point: (f32, f32)) -> bool {
@@ -1147,6 +1209,7 @@ impl LayeredApp for IslandApp {
             }
             TIMER_MEDIA_ID => {
                 if env.is_visible() && self.ui.media_needs_animation() && !self.auto_hidden {
+                    self.poll_audio_spectrum();
                     self.ui
                         .advance_media_phase(TIMER_MEDIA_INTERVAL as f32 / 1000.0);
                     self.refresh_media_metrics(env);
@@ -1232,9 +1295,20 @@ impl LayeredApp for IslandApp {
                 }
                 Some(0)
             }
+            WM_APP_AUDIO_SPECTRUM => {
+                if self.sync_audio_spectrum() {
+                    self.update_island_height();
+                    self.update_media_timer(env);
+                    if env.is_visible() && !self.auto_hidden {
+                        env.request_animation();
+                    }
+                }
+                Some(0)
+            }
             media::WM_APP_MEDIA => {
                 let snapshot = self.media.snapshot();
                 let changed = self.ui.set_media(snapshot.clone());
+                self.poll_audio_spectrum();
                 self.refresh_media_metrics(env);
                 if self.open_flag.load(Ordering::SeqCst)
                     && !self.auto_hidden

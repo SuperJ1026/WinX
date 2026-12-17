@@ -13,6 +13,7 @@ const HIDE_ON_FULLSCREEN_KEY: &str = "hideOnFullscreen";
 const MONITOR_KEY: &str = "monitor";
 const LYRIC_OFFSET_KEY: &str = "lyricOffsetMs";
 const QUICK_DOUYIN_KEY: &str = "quickDouyin";
+const AUDIO_SPECTRUM_KEY: &str = "audioSpectrum";
 
 /// WinX 独立运行时的设置目录（`%APPDATA%\WinX`，不可用时回退到
 /// `%LOCALAPPDATA%\WinX` / 临时目录）。
@@ -160,6 +161,8 @@ pub struct WinxSettings {
     pub lyric_offset_ms: i64,
     /// 快捷刷抖音窗口（可选功能，默认关闭）：开启后可从托盘菜单/设置面板快速打开应用内抖音窗口。
     pub quick_douyin: bool,
+    /// 显示真实音频频谱（默认开启）：展开媒体面板右侧与歌词胶囊内的跳动频谱；关闭后不显示。
+    pub show_audio_spectrum: bool,
 }
 
 impl Default for WinxSettings {
@@ -170,6 +173,7 @@ impl Default for WinxSettings {
             monitor: MonitorChoice::default(),
             lyric_offset_ms: 0,
             quick_douyin: false,
+            show_audio_spectrum: true,
         }
     }
 }
@@ -202,6 +206,7 @@ impl WinxSettings {
             MONITOR_KEY: self.monitor.as_str(),
             LYRIC_OFFSET_KEY: self.lyric_offset_ms,
             QUICK_DOUYIN_KEY: self.quick_douyin,
+            AUDIO_SPECTRUM_KEY: self.show_audio_spectrum,
         })
     }
 
@@ -233,6 +238,9 @@ impl WinxSettings {
         }
         if let Some(quick) = value.get(QUICK_DOUYIN_KEY).and_then(Value::as_bool) {
             settings.quick_douyin = quick;
+        }
+        if let Some(spectrum) = value.get(AUDIO_SPECTRUM_KEY).and_then(Value::as_bool) {
+            settings.show_audio_spectrum = spectrum;
         }
         settings
     }
@@ -276,6 +284,9 @@ impl WinxSettings {
         }
         if let Some(value) = object.get(QUICK_DOUYIN_KEY) {
             self.quick_douyin = parse_bool_value(QUICK_DOUYIN_KEY, value)?;
+        }
+        if let Some(value) = object.get(AUDIO_SPECTRUM_KEY) {
+            self.show_audio_spectrum = parse_bool_value(AUDIO_SPECTRUM_KEY, value)?;
         }
         Ok(())
     }
@@ -373,6 +384,7 @@ mod tests {
             .apply_patch(&json!({ "lyricOffsetMs": "100" }))
             .is_err());
         assert!(!settings.quick_douyin);
+        assert!(settings.show_audio_spectrum);
         settings
             .apply_patch(&json!({ "quickDouyin": true }))
             .unwrap();
@@ -380,11 +392,19 @@ mod tests {
         assert!(settings
             .apply_patch(&json!({ "quickDouyin": "yes" }))
             .is_err());
+        settings
+            .apply_patch(&json!({ "audioSpectrum": false }))
+            .unwrap();
+        assert!(!settings.show_audio_spectrum);
+        assert!(settings
+            .apply_patch(&json!({ "audioSpectrum": "no" }))
+            .is_err());
         let json = settings.to_json();
         assert_eq!(json["hideOnFullscreen"], json!(false));
         assert_eq!(json["monitor"], json!("display2"));
         assert_eq!(json["lyricOffsetMs"], json!(LYRIC_OFFSET_MAX_MS));
         assert_eq!(json["quickDouyin"], json!(true));
+        assert_eq!(json["audioSpectrum"], json!(false));
     }
 
     #[test]
@@ -403,6 +423,7 @@ mod tests {
             monitor: MonitorChoice::Display3,
             lyric_offset_ms: -350,
             quick_douyin: true,
+            show_audio_spectrum: false,
         };
         save(&dir, &settings).unwrap();
         assert_eq!(load(&dir), settings);

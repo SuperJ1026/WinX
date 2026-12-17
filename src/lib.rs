@@ -23,6 +23,7 @@ fn apply_settings_to_window(window: &native::NativeWindow, settings: settings::W
     window.set_display_settings(settings.hide_on_fullscreen, settings.monitor);
     window.set_lyric_offset_ms(settings.lyric_offset_ms);
     window.set_quick_douyin(settings.quick_douyin);
+    window.set_show_audio_spectrum(settings.show_audio_spectrum);
 }
 
 /// 启动 WinX 灵动岛与终端调试控制台（debug 构建使用）。

@@ -31,6 +31,7 @@ use winx_ui::gfx::ImageData;
 
 use super::accent::{self, CoverAccent};
 use super::app_icon;
+use super::audio::{AudioVisualizer, SPECTRUM_BANDS};
 use super::kugou_position::{KugouPositionMonitor, KugouPositionSample};
 use super::lyrics::{self, Lyrics};
 use super::netease;
@@ -102,6 +103,8 @@ pub struct MediaController {
     shared: Arc<Mutex<MediaSnapshot>>,
     commands: mpsc::Sender<WorkerCommand>,
     thread: Option<JoinHandle<()>>,
+    /// WASAPI 回环采集 + FFT 实时频谱（与 SMTC 快照无关，持续捕获系统当前输出）。
+    audio: Arc<AudioVisualizer>,
 }
 
 impl MediaController {
@@ -117,6 +120,7 @@ impl MediaController {
             shared,
             commands: tx,
             thread,
+            audio: AudioVisualizer::start(),
         }
     }
 
@@ -125,6 +129,11 @@ impl MediaController {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// 读取系统当前播放音频的实时频谱（16 段电平，0..=1）。
+    pub fn spectrum(&self) -> [f32; SPECTRUM_BANDS] {
+        self.audio.snapshot()
     }
 
     pub fn send(&self, command: MediaCommand) {

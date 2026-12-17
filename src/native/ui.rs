@@ -23,6 +23,7 @@ use std::sync::Arc;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
+use super::audio::SPECTRUM_BANDS;
 use super::icons::{draw_icon, Icon};
 use super::lyric_anim::{draw_decrypt_glyphs, layout_slots, line_seed, GlyphSlot, DECRYPT_SECS};
 use super::media::{MediaCommand, MediaSnapshot};
@@ -35,11 +36,24 @@ pub const COLLAPSED_W: f32 = 144.0;
 pub const COLLAPSED_H: f32 = 34.0;
 /// 展开态逻辑尺寸（宽而矮的横向胶囊）。
 pub const EXPANDED_W: f32 = 384.0;
+/// 展开媒体态逻辑宽度：比时钟态加宽，在右侧容纳真实音频频谱。
+pub const MEDIA_EXPANDED_W: f32 = 480.0;
 pub const EXPANDED_H: f32 = 94.0;
 pub const EXPANDED_RADIUS: f32 = 36.0;
 /// 固定透明画布：左右给悬停膨胀/投影留白，底部给投影留白，顶部贴屏。
-pub const CANVAS_W: f32 = EXPANDED_W + 72.0;
+pub const CANVAS_W: f32 = MEDIA_EXPANDED_W + 72.0;
 pub const CANVAS_H: f32 = EXPANDED_H + 26.0;
+
+/// 展开媒体态右侧频谱区几何（相对展开内容左上角，DIP）。
+const SPECTRUM_DIVIDER_X: f32 = 383.0;
+const SPECTRUM_X: f32 = 392.0;
+const SPECTRUM_Y: f32 = 22.0;
+const SPECTRUM_W: f32 = 72.0;
+const SPECTRUM_H: f32 = 50.0;
+const SPECTRUM_BAR_GAP: f32 = 2.0;
+/// 频谱峰值点停留时长（秒）与回落速度（满幅/秒）。
+const SPECTRUM_PEAK_HOLD_SECS: f32 = 0.10;
+const SPECTRUM_PEAK_FALL_SPEED: f32 = 1.15;
 
 /// 展开态标题可用宽度（与布局矩形一致，DIP）。
 const TITLE_VIEW_WIDTH: f32 = 160.0;
@@ -53,6 +67,11 @@ const TITLE_MARQUEE_PAUSE: f32 = 1.2;
 const LYRIC_SIDE_PADDING: f32 = 15.0;
 const LYRIC_TILE_SIZE: f32 = 20.0;
 const LYRIC_TILE_GAP: f32 = 10.0;
+/// 收起态歌词胶囊右侧紧凑频谱区（与歌词文本并排）。
+const LYRIC_SPECTRUM_W: f32 = 30.0;
+const LYRIC_SPECTRUM_H: f32 = 16.0;
+const LYRIC_SPECTRUM_GAP: f32 = 9.0;
+const LYRIC_SPECTRUM_BARS: usize = 8;
 /// 收起态歌词可视文本宽度：胶囊最大宽度不超过展开态 384，超出在视口内跑马灯滚动。
 const ISLAND_LYRIC_MAX_TEXT_W: f32 =
     EXPANDED_W - (LYRIC_SIDE_PADDING * 2.0 + LYRIC_TILE_SIZE + LYRIC_TILE_GAP);
@@ -179,10 +198,16 @@ pub struct UiState {
     /// 当前标题向左滚动的偏移量（DIP）。
     title_scroll_offset: f32,
     media_artist_full: String,
-    media_phase: f32,
     media_presence: Spring,
-    /// 本地时钟平滑外推的播放位置（毫秒），每 80ms 随媒体定时器推进，快照到达时校准。
+    /// 本地时钟平滑外推的播放位置（毫秒），每 33ms 随媒体定时器推进，快照到达时校准。
     media_position_ms: f32,
+    /// 真实音频频谱目标（来自 WASAPI 回环 + FFT，由媒体定时器刷新）。
+    spectrum_target: [f32; SPECTRUM_BANDS],
+    /// 界面平滑后的频谱柱高度（快起慢落）。
+    spectrum_display: [f32; SPECTRUM_BANDS],
+    /// 峰值点高度与停顿倒计时。
+    spectrum_peaks: [f32; SPECTRUM_BANDS],
+    spectrum_hold: [f32; SPECTRUM_BANDS],
     hover_prev: Spring,
     press_prev: Spring,
     hover_play: Spring,
@@ -196,6 +221,8 @@ pub struct UiState {
     drag_time_label: String,
     /// 是否在灵动岛窗口内显示歌词（false 时由独立顶层歌词胶囊显示）。
     island_lyrics: bool,
+    /// 是否显示真实音频频谱（默认开启；可在设置面板关闭）。
+    show_audio_spectrum: bool,
     /// 当前歌词行原文与开始时间（用于检测换行和生成真随机种子）。
     lyric_line: String,
     lyric_line_start: u64,
@@ -244,9 +271,12 @@ impl UiState {
             title_scroll_phase: 0.0,
             title_scroll_offset: 0.0,
             media_artist_full: String::new(),
-            media_phase: 0.0,
             media_presence: Spring::new(0.0),
             media_position_ms: 0.0,
+            spectrum_target: [0.0; SPECTRUM_BANDS],
+            spectrum_display: [0.0; SPECTRUM_BANDS],
+            spectrum_peaks: [0.0; SPECTRUM_BANDS],
+            spectrum_hold: [0.0; SPECTRUM_BANDS],
             hover_prev: Spring::new(0.0),
             press_prev: Spring::new(0.0),
             hover_play: Spring::new(0.0),
@@ -259,6 +289,7 @@ impl UiState {
             drag_position_ms: 0.0,
             drag_time_label: String::new(),
             island_lyrics: true,
+            show_audio_spectrum: true,
             lyric_line: String::new(),
             lyric_line_start: 0,
             lyric_seed: 0,
@@ -340,7 +371,12 @@ impl UiState {
                 }),
             });
             state.media_presence = Spring::new(1.0);
-            state.media_phase = 1.35;
+            // 仅离屏预览使用：提供一张静态示例频谱便于检查右侧频谱与占位均衡器绘制；
+            // 运行时频谱完全由 WASAPI 回环采集 + FFT 的真实数据驱动。
+            let preview = preview_spectrum();
+            state.spectrum_target = preview;
+            state.spectrum_display = preview;
+            state.spectrum_peaks = std::array::from_fn(|index| (preview[index] + 0.08).min(1.0));
             if with_lyrics {
                 state.lyric_anim_elapsed = if mode.contains("decrypt") {
                     DECRYPT_SECS * 0.42
@@ -476,13 +512,30 @@ impl UiState {
         self.lyric_lookup_for(position)
     }
 
+    /// 收起态歌词胶囊右侧为频谱预留的宽度（关闭频谱时恢复原布局）。
+    fn lyric_spectrum_reserve(&self) -> f32 {
+        if self.show_audio_spectrum && self.island_lyrics && !self.lyric_collapsed_text.is_empty() {
+            LYRIC_SPECTRUM_GAP + LYRIC_SPECTRUM_W
+        } else {
+            0.0
+        }
+    }
+
+    /// 收起态歌词文本可视宽度（为右侧频谱让出空间；关闭频谱时与旧版一致）。
+    fn island_lyric_max_text_w(&self) -> f32 {
+        (ISLAND_LYRIC_MAX_TEXT_W - self.lyric_spectrum_reserve()).max(40.0)
+    }
+
     /// 收起态胶囊为显示当前歌词行所需宽度（无歌词时即默认 144）。
     fn lyric_capsule_width(&self) -> f32 {
         if self.island_lyrics && !self.lyric_collapsed_text.is_empty() {
             (LYRIC_SIDE_PADDING * 2.0
                 + LYRIC_TILE_SIZE
                 + LYRIC_TILE_GAP
-                + self.lyric_collapsed_width.min(ISLAND_LYRIC_MAX_TEXT_W))
+                + self
+                    .lyric_collapsed_width
+                    .min(self.island_lyric_max_text_w())
+                + self.lyric_spectrum_reserve())
             .clamp(COLLAPSED_W, EXPANDED_W)
         } else {
             COLLAPSED_W
@@ -496,7 +549,8 @@ impl UiState {
     }
 
     fn collapsed_lyric_marquee_active(&self) -> bool {
-        self.show_island_lyric() && self.lyric_collapsed_width > ISLAND_LYRIC_MAX_TEXT_W + 0.5
+        self.show_island_lyric()
+            && self.lyric_collapsed_width > self.island_lyric_max_text_w() + 0.5
     }
 
     fn expanded_lyric_marquee_active(&self) -> bool {
@@ -516,7 +570,7 @@ impl UiState {
     /// 当前显示行滚动到末尾的最大偏移与单程时长。
     fn lyric_marquee_params(&self, collapsed: bool) -> (f32, f32) {
         let max_offset = if collapsed {
-            self.lyric_collapsed_width - ISLAND_LYRIC_MAX_TEXT_W + LYRIC_MARQUEE_END_GAP
+            self.lyric_collapsed_width - self.island_lyric_max_text_w() + LYRIC_MARQUEE_END_GAP
         } else {
             self.lyric_expanded_width - EXPANDED_LYRIC_MAX_TEXT_W + LYRIC_MARQUEE_END_GAP
         };
@@ -807,6 +861,7 @@ impl UiState {
             self.accent_target = None;
             self.accent_current = None;
             self.media_position_ms = 0.0;
+            self.clear_audio_spectrum();
             self.clear_lyrics();
             self.title_scroll_phase = 0.0;
             self.title_scroll_offset = 0.0;
@@ -839,13 +894,61 @@ impl UiState {
     }
 
     pub fn media_needs_animation(&self) -> bool {
+        self.media.active && (self.media.playing || self.spectrum_needs_animation())
+    }
+
+    /// 当前是否有正在播放的媒体（频谱只在真实播放中驱动界面跳动）。
+    pub fn is_media_playing(&self) -> bool {
         self.media.active && self.media.playing
     }
 
-    /// 80ms 轻量媒体定时器回调：推进均衡器相位，并在本地平滑推进播放进度与当前歌词行。
+    /// 是否显示真实音频频谱（默认开启）。
+    pub fn show_audio_spectrum(&self) -> bool {
+        self.show_audio_spectrum
+    }
+
+    /// 切换真实音频频谱显示；返回状态是否变化。关闭时清空频谱并停止跳动显示。
+    pub fn set_show_audio_spectrum(&mut self, enabled: bool) -> bool {
+        if self.show_audio_spectrum == enabled {
+            return false;
+        }
+        self.show_audio_spectrum = enabled;
+        if !enabled {
+            self.clear_audio_spectrum();
+        }
+        self.lyric_scroll_phase = 0.0;
+        true
+    }
+
+    /// 写入最新真实音频频谱目标（16 段电平，0..=1）；实际柱高由
+    /// [`UiState::advance_media_phase`] 按快起慢落平滑并追踪峰值。
+    pub fn set_audio_spectrum(&mut self, bands: [f32; SPECTRUM_BANDS]) {
+        for (target, value) in self.spectrum_target.iter_mut().zip(bands) {
+            *target = if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    fn clear_audio_spectrum(&mut self) {
+        self.spectrum_target = [0.0; SPECTRUM_BANDS];
+        self.spectrum_display = [0.0; SPECTRUM_BANDS];
+        self.spectrum_peaks = [0.0; SPECTRUM_BANDS];
+        self.spectrum_hold = [0.0; SPECTRUM_BANDS];
+    }
+
+    fn spectrum_needs_animation(&self) -> bool {
+        self.spectrum_target.iter().any(|&value| value > 0.004)
+            || self.spectrum_display.iter().any(|&value| value > 0.004)
+            || self.spectrum_peaks.iter().any(|&value| value > 0.012)
+    }
+
+    /// 约 33ms 轻量媒体定时器回调：推进真实频谱的平滑/峰值回落，并在本地平滑推进播放进度与当前歌词行。
     pub fn advance_media_phase(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.25);
         if self.media.active && self.media.playing {
-            self.media_phase = (self.media_phase + dt * 2.1) % 10_000.0;
             if !self.dragging_progress && self.media.duration_ms > 0 {
                 self.media_position_ms =
                     (self.media_position_ms + dt * 1000.0).min(self.media.duration_ms as f32);
@@ -853,6 +956,31 @@ impl UiState {
             if !self.dragging_progress {
                 let position = self.lyric_lookup_position_ms();
                 self.sync_lyric_line(position);
+            }
+        }
+        self.advance_spectrum(dt);
+    }
+
+    fn advance_spectrum(&mut self, dt: f32) {
+        for index in 0..SPECTRUM_BANDS {
+            let target = self.spectrum_target[index].clamp(0.0, 1.0);
+            let current = self.spectrum_display[index];
+            // 快起慢落：起音快速跟上真实电平，回落指数衰减，避免频谱闪断。
+            let rate = if target > current { 38.0 } else { 9.0 };
+            let factor = 1.0 - (-dt * rate).exp();
+            let mut next = (current + (target - current) * factor).clamp(0.0, 1.0);
+            if next < 0.006 {
+                next = 0.0;
+            }
+            self.spectrum_display[index] = next;
+            if next >= self.spectrum_peaks[index] {
+                self.spectrum_peaks[index] = next;
+                self.spectrum_hold[index] = SPECTRUM_PEAK_HOLD_SECS;
+            } else if self.spectrum_hold[index] > 0.0 {
+                self.spectrum_hold[index] -= dt;
+            } else {
+                self.spectrum_peaks[index] =
+                    (self.spectrum_peaks[index] - dt * SPECTRUM_PEAK_FALL_SPEED).max(next);
             }
         }
     }
@@ -883,6 +1011,16 @@ impl UiState {
         self.cancel_drag();
     }
 
+    /// 展开态目标宽度：时钟态 384；媒体态开启频谱时随媒体出现过渡到 480，关闭频谱时保持 384。
+    fn expanded_target_width(&self) -> f32 {
+        let media_w = if self.show_audio_spectrum {
+            MEDIA_EXPANDED_W
+        } else {
+            EXPANDED_W
+        };
+        EXPANDED_W + (media_w - EXPANDED_W) * self.media_presence.value.clamp(0.0, 1.0)
+    }
+
     /// 当前弹簧插值下的灵动岛逻辑尺寸（顶部中心保持不动，可轻微过冲回弹）。
     pub fn window_size(&self) -> (f32, f32) {
         let ew = self.expand_w.value.clamp(-0.08, 1.12);
@@ -890,7 +1028,7 @@ impl UiState {
         let collapsed_w =
             (COLLAPSED_W + self.lyric_spread.value).clamp(COLLAPSED_W - 6.0, EXPANDED_W);
         (
-            collapsed_w + (EXPANDED_W - collapsed_w) * ew,
+            collapsed_w + (self.expanded_target_width() - collapsed_w) * ew,
             COLLAPSED_H + (EXPANDED_H - COLLAPSED_H) * eh,
         )
     }
@@ -913,10 +1051,15 @@ impl UiState {
     fn expanded_rect(&self) -> Rect {
         let (island_w, island_h) = self.window_size();
         let progress = smoothstep(0.28, 0.96, self.expand_h.value.clamp(0.0, 1.0));
-        let ex = (island_w - EXPANDED_W) * 0.5;
+        let expanded_w = if self.media.active && self.show_audio_spectrum {
+            MEDIA_EXPANDED_W
+        } else {
+            EXPANDED_W
+        };
+        let ex = (island_w - expanded_w) * 0.5;
         let ey = (island_h - EXPANDED_H) * 0.5;
         let slide = (1.0 - ease_out_cubic(progress)) * 7.0;
-        Rect::new(ex, ey + slide, EXPANDED_W, EXPANDED_H)
+        Rect::new(ex, ey + slide, expanded_w, EXPANDED_H)
     }
 
     fn media_control_rects(ex: f32, ey: f32) -> (Rect, Rect, Rect) {
@@ -926,6 +1069,11 @@ impl UiState {
             Rect::new(ex + 300.0, cy - 18.0, 36.0, 36.0),
             Rect::new(ex + 344.0, cy - 15.0, 30.0, 30.0),
         )
+    }
+
+    /// 展开媒体态右侧真实音频频谱的绘制矩形（与按钮组之间由竖线分隔）。
+    fn spectrum_rect(ex: f32, ey: f32) -> Rect {
+        Rect::new(ex + SPECTRUM_X, ey + SPECTRUM_Y, SPECTRUM_W, SPECTRUM_H)
     }
 
     fn progress_track_rect(ex: f32, ey: f32) -> Rect {
@@ -1379,9 +1527,12 @@ impl UiState {
         let hover = self.hover_spring.value.clamp(0.0, 1.0);
         let p = self.palette();
         let show_lyric = self.show_island_lyric();
-        let lyric_view_w = self.lyric_collapsed_width.min(ISLAND_LYRIC_MAX_TEXT_W);
+        let lyric_view_w = self
+            .lyric_collapsed_width
+            .min(self.island_lyric_max_text_w());
+        let spectrum_reserve = self.lyric_spectrum_reserve();
         let tile_x = if show_lyric {
-            let content_w = LYRIC_TILE_SIZE + LYRIC_TILE_GAP + lyric_view_w;
+            let content_w = LYRIC_TILE_SIZE + LYRIC_TILE_GAP + lyric_view_w + spectrum_reserve;
             cx - content_w * 0.5
         } else {
             cx - 59.0
@@ -1472,6 +1623,15 @@ impl UiState {
                     self.lyric_seed,
                 );
             }
+            if self.show_audio_spectrum {
+                let spectrum = Rect::new(
+                    text_x + lyric_view_w + LYRIC_SPECTRUM_GAP,
+                    cy - LYRIC_SPECTRUM_H * 0.5,
+                    LYRIC_SPECTRUM_W,
+                    LYRIC_SPECTRUM_H,
+                );
+                self.draw_compact_spectrum(g, spectrum, alpha);
+            }
         } else {
             let title_color = p.hover_text(p.text_primary, hover).with_alpha(alpha);
             g.text(
@@ -1549,7 +1709,12 @@ impl UiState {
     }
 
     fn draw_expanded_media(&self, g: &Gfx, width: f32, height: f32, alpha: f32, eased: f32) {
-        let ex = (width - EXPANDED_W) * 0.5;
+        let content_w = if self.show_audio_spectrum {
+            MEDIA_EXPANDED_W
+        } else {
+            EXPANDED_W
+        };
+        let ex = (width - content_w) * 0.5;
         let ey = (height - EXPANDED_H) * 0.5;
         let hover = self.hover_spring.value.clamp(0.0, 1.0);
         let p = self.palette();
@@ -1563,15 +1728,27 @@ impl UiState {
             (0.20 + 0.05 * hover) * p.glow_scale * alpha * eased,
             GlowKind::Warm,
         );
-        self.media_glow(
-            g,
-            ex + 336.0,
-            ey + 47.0,
-            34.0,
-            30.0,
-            0.09 * p.glow_scale * alpha * eased,
-            GlowKind::Ember,
-        );
+        if self.show_audio_spectrum {
+            self.media_glow(
+                g,
+                ex + 428.0,
+                ey + 47.0,
+                44.0,
+                32.0,
+                0.11 * p.glow_scale * alpha * eased,
+                GlowKind::Ember,
+            );
+        } else {
+            self.media_glow(
+                g,
+                ex + 336.0,
+                ey + 47.0,
+                34.0,
+                30.0,
+                0.09 * p.glow_scale * alpha * eased,
+                GlowKind::Ember,
+            );
+        }
 
         let tile = Rect::new(ex + 20.0, ey + 18.0, 58.0, 58.0);
         if let Some(artwork) = self.media.artwork.as_ref() {
@@ -1769,31 +1946,130 @@ impl UiState {
             self.media.can_next,
             alpha,
         );
+
+        if self.show_audio_spectrum {
+            // 右侧：真实音频频谱（WASAPI 回环 + FFT）。
+            g.fill_rect(
+                Rect::new(ex + SPECTRUM_DIVIDER_X, ey + 24.0, 1.0, 46.0),
+                p.overlay(0.10).with_alpha(alpha),
+            );
+            self.draw_spectrum(g, ex, ey, alpha);
+        }
     }
 
     fn draw_equalizer(&self, g: &Gfx, rect: Rect, bars: usize, alpha: f32) {
+        if !self.show_audio_spectrum {
+            // 关闭频谱后使用静态品牌星芒占位，不再绘制任何跳动条。
+            let size = (rect.w.min(rect.h) * 0.9).max(8.0);
+            draw_icon(
+                g,
+                Icon::Sparkle,
+                Rect::new(
+                    rect.x + (rect.w - size) * 0.5,
+                    rect.y + (rect.h - size) * 0.5,
+                    size,
+                    size,
+                ),
+                Color::rgb(0xFFFFFF).with_alpha(0.92 * alpha),
+            );
+            return;
+        }
         let playing = self.media.playing;
-        let gap = (rect.w * 0.16).max(1.2);
+        let bars = bars.max(1);
+        let gap = if bars > 1 {
+            (rect.w * 0.16).max(1.2)
+        } else {
+            0.0
+        };
         let bar_w = ((rect.w - gap * (bars.saturating_sub(1)) as f32) / bars as f32).max(1.2);
-        let paused_pattern = [0.36f32, 0.76, 0.52, 0.88, 0.42];
+        let group = (SPECTRUM_BANDS / bars).max(1);
         for index in 0..bars {
-            let ratio = if playing {
-                let t = self.media_phase * 2.1 + index as f32 * 1.65;
-                let a = t.sin() * 0.5 + 0.5;
-                let b = (t * 1.73 + 0.9).sin() * 0.5 + 0.5;
-                0.22 + 0.78 * (0.62 * a + 0.38 * b)
+            let start = (index * group).min(SPECTRUM_BANDS - 1);
+            let end = if index + 1 == bars {
+                SPECTRUM_BANDS
             } else {
-                paused_pattern[index % paused_pattern.len()] * 0.72
+                ((index + 1) * group).min(SPECTRUM_BANDS)
             };
-            let height = (rect.h * ratio).clamp(bar_w, rect.h);
+            let level = self.spectrum_display[start..end.max(start + 1)]
+                .iter()
+                .cloned()
+                .fold(0.0f32, f32::max);
+            let height = (bar_w + (rect.h - bar_w) * level).clamp(bar_w, rect.h);
             let x = rect.x + index as f32 * (bar_w + gap);
             let y = rect.y + rect.h - height;
-            let bar_alpha = if playing { 0.96 } else { 0.62 } * alpha;
+            let bar_alpha = (0.34 + 0.62 * level) * if playing { 1.0 } else { 0.72 } * alpha;
             g.fill_round_rect(
                 Rect::new(x, y, bar_w, height),
                 bar_w * 0.5,
                 Color::rgb(0xFFFFFF).with_alpha(bar_alpha),
             );
+        }
+    }
+
+    /// 绘制收起态歌词胶囊右侧的紧凑真实频谱（8 根圆角柱，按 2 段频段合并）。
+    fn draw_compact_spectrum(&self, g: &Gfx, rect: Rect, alpha: f32) {
+        let bars = LYRIC_SPECTRUM_BARS;
+        let gap = 1.6f32;
+        let bar_w = ((rect.w - gap * (bars.saturating_sub(1)) as f32) / bars as f32).max(1.0);
+        let group = (SPECTRUM_BANDS / bars).max(1);
+        let active = self.media.playing;
+        let gradient = self.accent_gradient();
+        for index in 0..bars {
+            let start = (index * group).min(SPECTRUM_BANDS - 1);
+            let end = if index + 1 == bars {
+                SPECTRUM_BANDS
+            } else {
+                ((index + 1) * group).min(SPECTRUM_BANDS)
+            };
+            let level = self.spectrum_display[start..end.max(start + 1)]
+                .iter()
+                .cloned()
+                .fold(0.0f32, f32::max);
+            let height = (bar_w + (rect.h - bar_w) * level).clamp(bar_w, rect.h);
+            let x = rect.x + index as f32 * (bar_w + gap);
+            let y = rect.bottom() - height;
+            let bar_alpha = (0.42 + 0.58 * level) * if active { 1.0 } else { 0.68 } * alpha;
+            let bar = Rect::new(x, y, bar_w, height);
+            if let Some((start_color, end_color)) = gradient {
+                g.fill_gradient_round_rect(bar, bar_w * 0.5, bar_alpha, start_color, end_color);
+            } else {
+                g.fill_accent_round_rect(bar, bar_w * 0.5, bar_alpha);
+            }
+        }
+    }
+
+    /// 绘制展开媒体态右侧频谱：16 根按真实频段电平跳动的圆角柱 + 峰值点。
+    fn draw_spectrum(&self, g: &Gfx, ex: f32, ey: f32, alpha: f32) {
+        let rect = Self::spectrum_rect(ex, ey);
+        let p = self.palette();
+        let active = self.media.playing;
+        let bars = SPECTRUM_BANDS;
+        let gap = SPECTRUM_BAR_GAP;
+        let bar_w = ((rect.w - gap * (bars - 1) as f32) / bars as f32).max(1.2);
+        let gradient = self.accent_gradient();
+        for index in 0..bars {
+            let level = self.spectrum_display[index].clamp(0.0, 1.0);
+            let height = (bar_w + (rect.h - bar_w) * level).clamp(bar_w, rect.h);
+            let x = rect.x + index as f32 * (bar_w + gap);
+            let y = rect.bottom() - height;
+            let bar_alpha = (0.34 + 0.62 * level) * if active { 1.0 } else { 0.72 } * alpha;
+            let bar = Rect::new(x, y, bar_w, height);
+            if let Some((start, end)) = gradient {
+                g.fill_gradient_round_rect(bar, bar_w * 0.5, bar_alpha, start, end);
+            } else {
+                g.fill_accent_round_rect(bar, bar_w * 0.5, bar_alpha);
+            }
+            let peak = self.spectrum_peaks[index].clamp(level, 1.0);
+            if peak > level + 0.025 && peak > 0.04 {
+                let peak_height = (bar_w + (rect.h - bar_w) * peak).clamp(bar_w, rect.h);
+                let cap_y = (rect.bottom() - peak_height).max(rect.y);
+                let cap_h = 2.0f32.min(bar_w);
+                g.fill_round_rect(
+                    Rect::new(x, cap_y, bar_w, cap_h),
+                    cap_h * 0.5,
+                    p.text_primary.with_alpha(0.48 * alpha),
+                );
+            }
         }
     }
 
@@ -1870,6 +2146,14 @@ fn drive_button(
 fn format_time(ms: u64) -> String {
     let total_seconds = ms / 1000;
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+/// 仅离屏预览使用的静态示例频谱（模拟一段真实音乐的能量分布），不参与运行时绘制。
+fn preview_spectrum() -> [f32; SPECTRUM_BANDS] {
+    [
+        0.56, 0.82, 0.64, 0.94, 0.72, 0.48, 0.86, 0.68, 0.78, 0.54, 0.62, 0.46, 0.52, 0.40, 0.34,
+        0.24,
+    ]
 }
 
 /// 预览用的合成专辑封面（青紫渐变 + 光球），仅用于离线检查封面绘制/圆角遮罩。
@@ -2479,5 +2763,155 @@ mod tests {
             (highlight.r - palette.lyric.r).abs() > 0.01
                 || (highlight.b - palette.lyric.b).abs() > 0.01
         );
+    }
+
+    #[test]
+    fn media_expanded_widens_for_right_side_spectrum_without_overlap() {
+        let mut ui = UiState::preview("media-expanded");
+        let (width, height) = ui.window_size();
+        assert!((width - MEDIA_EXPANDED_W).abs() < 0.01);
+        assert!((height - EXPANDED_H).abs() < 0.01);
+        // 时钟展开态保持原宽度，不因频谱预留空间而变宽。
+        let clock = UiState::preview("expanded");
+        assert!((clock.window_size().0 - EXPANDED_W).abs() < 0.01);
+
+        let rect = ui.expanded_rect();
+        let (prev, play, next) = UiState::media_control_rects(rect.x, rect.y);
+        let spectrum = UiState::spectrum_rect(rect.x, rect.y);
+        let track = UiState::progress_track_rect(rect.x, rect.y);
+        assert!(prev.x < play.x && play.x < next.x);
+        assert!(next.right() < spectrum.x, "频谱应位于控制按钮右侧");
+        assert!(spectrum.right() <= rect.right(), "频谱不应超出胶囊右边界");
+        assert!(spectrum.y >= rect.y && spectrum.bottom() <= rect.bottom());
+        assert!(track.right() < spectrum.x);
+
+        // 预览态带入示例频谱；柱高与峰值点应可见，且卡片宽度由媒体出现驱动。
+        assert!(ui.spectrum_display.iter().cloned().fold(0.0f32, f32::max) > 0.8);
+        assert!(ui.spectrum_peaks.iter().all(|&peak| peak > 0.2));
+        ui.collapse();
+        for _ in 0..240 {
+            ui.step(1.0 / 60.0);
+        }
+        assert!((ui.window_size().0 - COLLAPSED_W).abs() < 0.2);
+    }
+
+    #[test]
+    fn real_audio_spectrum_drives_display_peaks_and_settles_on_pause() {
+        let mut ui = UiState::new();
+        ui.on_show(false);
+        ui.set_media(sample_media());
+        let mut bands = [0.0f32; SPECTRUM_BANDS];
+        bands[2] = 0.9;
+        bands[9] = 0.45;
+        ui.set_audio_spectrum(bands);
+        ui.advance_media_phase(0.033);
+        // 快起：首帧即跟随真实频谱目标；无输入频段保持静止。
+        assert!(ui.spectrum_display[2] > 0.55);
+        assert!((ui.spectrum_display[9] - 0.45 * 0.72).abs() < 0.15);
+        assert_eq!(ui.spectrum_display[0], 0.0);
+        assert!(ui.spectrum_peaks[2] >= ui.spectrum_display[2]);
+        assert!(ui.media_needs_animation());
+
+        // 持续输入：峰值随更高电平抬升。
+        bands[2] = 1.0;
+        ui.set_audio_spectrum(bands);
+        for _ in 0..10 {
+            ui.advance_media_phase(0.033);
+        }
+        assert!(ui.spectrum_display[2] > 0.95);
+        assert!(ui.spectrum_peaks[2] > 0.95);
+
+        // 暂停后目标归零：柱高与峰值回落，能量清零后动画停止。
+        ui.set_media(MediaSnapshot {
+            playing: false,
+            ..sample_media()
+        });
+        ui.set_audio_spectrum([0.0; SPECTRUM_BANDS]);
+        for _ in 0..120 {
+            ui.advance_media_phase(0.033);
+        }
+        assert!(ui.spectrum_display.iter().all(|&value| value < 0.006));
+        assert!(ui.spectrum_peaks.iter().all(|&value| value < 0.012));
+        assert!(!ui.media_needs_animation());
+    }
+
+    #[test]
+    fn lyric_capsule_shows_spectrum_and_setting_restores_original_layout() {
+        let gfx = Gfx::new_layered(512, 120, 96.0).unwrap();
+        let mut ui = UiState::new();
+        ui.on_show(false);
+        ui.set_media(MediaSnapshot {
+            lyrics: Some(Arc::new(crate::native::lyrics::mock_lyrics(226_000))),
+            ..sample_media()
+        });
+        ui.prepare_preview(&gfx);
+        assert!(ui.show_audio_spectrum());
+
+        // 开启频谱：歌词胶囊在最右侧预留紧凑频谱区，文本视口相应缩短。
+        let reserve = LYRIC_SPECTRUM_GAP + LYRIC_SPECTRUM_W;
+        let max_text_with_spectrum = ui.island_lyric_max_text_w();
+        assert!((ISLAND_LYRIC_MAX_TEXT_W - reserve - max_text_with_spectrum).abs() < 0.01);
+        let width_with_spectrum = ui.lyric_capsule_width();
+        let spectrum = Rect::new(
+            LYRIC_SIDE_PADDING
+                + LYRIC_TILE_SIZE
+                + LYRIC_TILE_GAP
+                + ui.lyric_collapsed_width.min(max_text_with_spectrum)
+                + LYRIC_SPECTRUM_GAP,
+            0.0,
+            LYRIC_SPECTRUM_W,
+            LYRIC_SPECTRUM_H,
+        );
+        assert!(spectrum.x >= LYRIC_SIDE_PADDING + LYRIC_TILE_SIZE + LYRIC_TILE_GAP);
+        assert!(
+            spectrum.right() + LYRIC_SIDE_PADDING <= width_with_spectrum + 0.01,
+            "紧凑频谱应完整落在歌词胶囊内"
+        );
+
+        // 频谱数据驱动歌词胶囊的跳动显示；关闭后清空并恢复原有的文本可视宽度。
+        ui.set_audio_spectrum([0.9; SPECTRUM_BANDS]);
+        ui.advance_media_phase(0.033);
+        assert!(ui.spectrum_display[0] > 0.5);
+        assert!(ui.set_show_audio_spectrum(false));
+        assert!(!ui.show_audio_spectrum());
+        assert!(ui.spectrum_display.iter().all(|&value| value == 0.0));
+        assert!((ui.island_lyric_max_text_w() - ISLAND_LYRIC_MAX_TEXT_W).abs() < 0.01);
+        let width_without_spectrum = ui.lyric_capsule_width();
+        assert!(width_without_spectrum < width_with_spectrum);
+        assert!(
+            (width_with_spectrum - width_without_spectrum - reserve).abs() < 0.01
+                || width_with_spectrum >= EXPANDED_W
+        );
+        for _ in 0..120 {
+            ui.step(1.0 / 60.0);
+        }
+        assert!((ui.window_size().0 - width_without_spectrum).abs() < 0.5);
+
+        // 再次开启恢复频谱预留与原始文本视口。
+        assert!(ui.set_show_audio_spectrum(true));
+        assert!((ui.island_lyric_max_text_w() - max_text_with_spectrum).abs() < 0.01);
+    }
+
+    #[test]
+    fn disabling_audio_spectrum_restores_expanded_media_width() {
+        let mut ui = UiState::preview("media-expanded");
+        assert!((ui.window_size().0 - MEDIA_EXPANDED_W).abs() < 0.01);
+        assert!(ui.set_show_audio_spectrum(false));
+        let (width, height) = ui.window_size();
+        assert!((width - EXPANDED_W).abs() < 0.01);
+        assert!((height - EXPANDED_H).abs() < 0.01);
+        let rect = ui.expanded_rect();
+        assert!((rect.w - EXPANDED_W).abs() < 0.01);
+        let (_, _, next) = UiState::media_control_rects(rect.x, rect.y);
+        assert!(
+            next.right() <= rect.right(),
+            "关闭频谱后控制按钮仍应完整落在胶囊内"
+        );
+        assert!(ui.spectrum_display.iter().all(|&value| value == 0.0));
+
+        // 时钟展开态不受频谱开关影响。
+        let mut clock = UiState::preview("expanded");
+        clock.set_show_audio_spectrum(false);
+        assert!((clock.window_size().0 - EXPANDED_W).abs() < 0.01);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "winx"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "WinX — Windows 顶部灵动岛：纯 Rust / Win32 / Direct2D 原生桌面应用"
 license = "MIT"
@@ -33,7 +33,9 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",

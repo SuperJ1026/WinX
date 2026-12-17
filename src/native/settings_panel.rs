@@ -22,7 +22,8 @@ use winx_ui::gfx::{Color, Font, Gfx, Rect, TextAlign, VAlign};
 use winx_ui::{LayeredApp, LayeredWindow, WindowEnv, WindowSpec};
 
 use super::app::{
-    WM_APP_DISPLAY_SETTINGS, WM_APP_HIDE, WM_APP_LYRICS_MODE, WM_APP_LYRIC_OFFSET, WM_APP_SHOW,
+    WM_APP_AUDIO_SPECTRUM, WM_APP_DISPLAY_SETTINGS, WM_APP_HIDE, WM_APP_LYRICS_MODE,
+    WM_APP_LYRIC_OFFSET, WM_APP_SHOW,
 };
 use super::icons::{draw_icon, Icon};
 use crate::settings::{
@@ -34,8 +35,8 @@ const CLASS_NAME: &str = "WinXSettingsWindow";
 const WINDOW_TITLE: &str = "WinX 设置";
 
 const CANVAS_W: f32 = 500.0;
-const CANVAS_H: f32 = 606.0;
-const CARD: Rect = Rect::new(18.0, 18.0, 464.0, 570.0);
+const CANVAS_H: f32 = 660.0;
+const CARD: Rect = Rect::new(18.0, 18.0, 464.0, 624.0);
 
 const WM_SETTINGS_SHOW: u32 = WM_APP + 1;
 const WM_SETTINGS_REFRESH: u32 = WM_APP + 2;
@@ -48,23 +49,24 @@ const CLOSE_RECT: Rect = Rect::new(430.0, 34.0, 28.0, 28.0);
 const LYRICS_ISLAND_RECT: Rect = Rect::new(267.0, 101.0, 95.0, 28.0);
 const LYRICS_OVERLAY_RECT: Rect = Rect::new(366.0, 101.0, 95.0, 28.0);
 const FULLSCREEN_SWITCH_RECT: Rect = Rect::new(410.0, 148.0, 50.0, 40.0);
+const AUDIO_SPECTRUM_SWITCH_RECT: Rect = Rect::new(410.0, 208.0, 50.0, 40.0);
 const MONITOR_X0: f32 = 36.0;
-const MONITOR_Y: f32 = 264.0;
+const MONITOR_Y: f32 = 318.0;
 const MONITOR_W: f32 = 80.0;
 const MONITOR_H: f32 = 30.0;
 const MONITOR_GAP: f32 = 7.0;
-const OFFSET_MINUS_RECT: Rect = Rect::new(36.0, 354.0, 40.0, 30.0);
-const OFFSET_PLUS_RECT: Rect = Rect::new(346.0, 354.0, 40.0, 30.0);
-const OFFSET_RESET_RECT: Rect = Rect::new(396.0, 354.0, 68.0, 30.0);
-const OFFSET_SLIDER_HIT: Rect = Rect::new(84.0, 348.0, 252.0, 42.0);
+const OFFSET_MINUS_RECT: Rect = Rect::new(36.0, 408.0, 40.0, 30.0);
+const OFFSET_PLUS_RECT: Rect = Rect::new(346.0, 408.0, 40.0, 30.0);
+const OFFSET_RESET_RECT: Rect = Rect::new(396.0, 408.0, 68.0, 30.0);
+const OFFSET_SLIDER_HIT: Rect = Rect::new(84.0, 402.0, 252.0, 42.0);
 const OFFSET_TRACK_X: f32 = 92.0;
-const OFFSET_TRACK_Y: f32 = 369.0;
+const OFFSET_TRACK_Y: f32 = 423.0;
 const OFFSET_TRACK_W: f32 = 242.0;
-const QUICK_DOUYIN_SWITCH_RECT: Rect = Rect::new(410.0, 420.0, 50.0, 40.0);
-const TOGGLE_ISLAND_RECT: Rect = Rect::new(36.0, 530.0, 124.0, 36.0);
-const CLOSE_PANEL_RECT: Rect = Rect::new(172.0, 530.0, 96.0, 36.0);
-const EXIT_RECT: Rect = Rect::new(280.0, 530.0, 84.0, 36.0);
-const OPEN_DOUYIN_RECT: Rect = Rect::new(372.0, 530.0, 92.0, 36.0);
+const QUICK_DOUYIN_SWITCH_RECT: Rect = Rect::new(410.0, 474.0, 50.0, 40.0);
+const TOGGLE_ISLAND_RECT: Rect = Rect::new(36.0, 584.0, 124.0, 36.0);
+const CLOSE_PANEL_RECT: Rect = Rect::new(172.0, 584.0, 96.0, 36.0);
+const EXIT_RECT: Rect = Rect::new(280.0, 584.0, 84.0, 36.0);
+const OPEN_DOUYIN_RECT: Rect = Rect::new(372.0, 584.0, 92.0, 36.0);
 
 const MONITOR_OPTIONS: [MonitorChoice; 5] = [
     MonitorChoice::Cursor,
@@ -103,6 +105,7 @@ enum PanelHit {
     LyricsIsland,
     LyricsOverlay,
     Fullscreen,
+    AudioSpectrum,
     QuickDouyin,
     Monitor(MonitorChoice),
     OffsetMinus,
@@ -124,6 +127,7 @@ fn hit_at(x: f32, y: f32, show_exit: bool, quick_douyin: bool) -> Option<PanelHi
         (LYRICS_ISLAND_RECT, PanelHit::LyricsIsland),
         (LYRICS_OVERLAY_RECT, PanelHit::LyricsOverlay),
         (FULLSCREEN_SWITCH_RECT, PanelHit::Fullscreen),
+        (AUDIO_SPECTRUM_SWITCH_RECT, PanelHit::AudioSpectrum),
         (QUICK_DOUYIN_SWITCH_RECT, PanelHit::QuickDouyin),
         (OFFSET_MINUS_RECT, PanelHit::OffsetMinus),
         (OFFSET_PLUS_RECT, PanelHit::OffsetPlus),
@@ -157,6 +161,7 @@ struct PanelShared {
     monitor: Arc<AtomicU8>,
     lyric_offset_ms: Arc<AtomicI32>,
     quick_douyin: Arc<AtomicBool>,
+    show_audio_spectrum: Arc<AtomicBool>,
     island_hwnd: Arc<AtomicIsize>,
     island_visible: Arc<AtomicBool>,
     data_dir: Mutex<PathBuf>,
@@ -172,6 +177,7 @@ impl PanelShared {
             monitor: MonitorChoice::from_u8(self.monitor.load(Ordering::SeqCst)),
             lyric_offset_ms: self.lyric_offset_ms.load(Ordering::SeqCst) as i64,
             quick_douyin: self.quick_douyin.load(Ordering::SeqCst),
+            show_audio_spectrum: self.show_audio_spectrum.load(Ordering::SeqCst),
         }
     }
 
@@ -232,12 +238,14 @@ pub(crate) struct SettingsPanelHost {
 }
 
 impl SettingsPanelHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         lyrics_display: Arc<AtomicU8>,
         hide_on_fullscreen: Arc<AtomicBool>,
         monitor: Arc<AtomicU8>,
         lyric_offset_ms: Arc<AtomicI32>,
         quick_douyin: Arc<AtomicBool>,
+        show_audio_spectrum: Arc<AtomicBool>,
         island_hwnd: Arc<AtomicIsize>,
         island_visible: Arc<AtomicBool>,
         data_dir: PathBuf,
@@ -250,6 +258,7 @@ impl SettingsPanelHost {
                 monitor,
                 lyric_offset_ms,
                 quick_douyin,
+                show_audio_spectrum,
                 island_hwnd,
                 island_visible,
                 data_dir: Mutex::new(data_dir),
@@ -424,6 +433,15 @@ impl SettingsPanelApp {
                 self.shared.post_island(WM_APP_DISPLAY_SETTINGS, 0);
                 self.save_error = self.shared.save().err();
             }
+            PanelHit::AudioSpectrum => {
+                let next = !self.shared.show_audio_spectrum.load(Ordering::SeqCst);
+                self.shared
+                    .show_audio_spectrum
+                    .store(next, Ordering::SeqCst);
+                self.shared
+                    .post_island(WM_APP_AUDIO_SPECTRUM, usize::from(next));
+                self.save_error = self.shared.save().err();
+            }
             PanelHit::QuickDouyin => {
                 let next = !self.shared.quick_douyin.load(Ordering::SeqCst);
                 self.shared.quick_douyin.store(next, Ordering::SeqCst);
@@ -487,6 +505,7 @@ impl LayeredApp for SettingsPanelApp {
             monitor: MonitorChoice::from_u8(self.shared.monitor.load(Ordering::SeqCst)),
             lyric_offset_ms: self.shared.lyric_offset_ms.load(Ordering::SeqCst) as i64,
             quick_douyin: self.shared.quick_douyin.load(Ordering::SeqCst),
+            show_audio_spectrum: self.shared.show_audio_spectrum.load(Ordering::SeqCst),
             island_visible: self.shared.island_visible.load(Ordering::SeqCst),
             hover: self.hover,
             pressed: self.pressed,
@@ -634,6 +653,7 @@ struct PanelView<'a> {
     monitor: MonitorChoice,
     lyric_offset_ms: i64,
     quick_douyin: bool,
+    show_audio_spectrum: bool,
     island_visible: bool,
     hover: Option<PanelHit>,
     pressed: Option<PanelHit>,
@@ -792,12 +812,48 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
 
     gfx.line(36.0, 204.0, 464.0, 204.0, palette.overlay(0.07), 1.0);
 
+    // 真实音频频谱（默认开启）：展开媒体面板右侧与歌词胶囊内显示跳动频谱。
+    draw_section_label(
+        gfx,
+        palette,
+        Rect::new(36.0, 212.0, 260.0, 20.0),
+        Rect::new(36.0, 232.0, 360.0, 16.0),
+        "音频频谱",
+        "展开媒体面板和歌词胶囊右侧显示真实跳动频谱（默认开启）",
+    );
+    let spectrum_track = Rect::new(414.0, 216.0, 42.0, 24.0);
+    if view.hover == Some(PanelHit::AudioSpectrum) || view.pressed == Some(PanelHit::AudioSpectrum)
+    {
+        gfx.fill_round_rect(AUDIO_SPECTRUM_SWITCH_RECT, 14.0, palette.overlay(0.05));
+    }
+    if view.show_audio_spectrum {
+        gfx.fill_accent_round_rect(spectrum_track, 12.0, 1.0);
+    } else {
+        gfx.fill_round_rect(spectrum_track, 12.0, palette.overlay(0.14));
+        gfx.stroke_round_rect(
+            spectrum_track.inset(0.5, 0.5),
+            11.5,
+            palette.overlay(0.10),
+            1.0,
+        );
+    }
+    let spectrum_knob_x = if view.show_audio_spectrum {
+        spectrum_track.x + spectrum_track.w - 21.0
+    } else {
+        spectrum_track.x + 3.0
+    };
+    let spectrum_knob = Rect::new(spectrum_knob_x, spectrum_track.y + 3.0, 18.0, 18.0);
+    gfx.fill_round_rect(spectrum_knob, 9.0, Color::rgb(0xFFFFFF));
+    gfx.stroke_round_rect(spectrum_knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
+
+    gfx.line(36.0, 258.0, 464.0, 258.0, palette.overlay(0.07), 1.0);
+
     // 停靠显示器。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 214.0, 240.0, 20.0),
-        Rect::new(36.0, 234.0, 360.0, 16.0),
+        Rect::new(36.0, 268.0, 240.0, 20.0),
+        Rect::new(36.0, 288.0, 360.0, 16.0),
         "停靠显示器",
         "多屏时固定停靠，或跟随鼠标所在屏幕",
     );
@@ -814,13 +870,13 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         );
     }
 
-    gfx.line(36.0, 310.0, 464.0, 310.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 364.0, 464.0, 364.0, palette.overlay(0.07), 1.0);
 
     // 歌词偏移校准。
     gfx.text(
         "歌词偏移校准",
         Font::Emphasis,
-        Rect::new(36.0, 322.0, 200.0, 20.0),
+        Rect::new(36.0, 376.0, 200.0, 20.0),
         palette.text_primary,
         TextAlign::Left,
         VAlign::Center,
@@ -829,7 +885,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         gfx,
         &format_offset(view.lyric_offset_ms),
         Font::Emphasis,
-        Rect::new(300.0, 322.0, 164.0, 20.0),
+        Rect::new(300.0, 376.0, 164.0, 20.0),
         accent,
     );
 
@@ -887,24 +943,24 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.text(
         "范围 -5000 ~ +5000 ms · 正值歌词提前，负值延后",
         Font::Caption,
-        Rect::new(36.0, 390.0, 428.0, 16.0),
+        Rect::new(36.0, 444.0, 428.0, 16.0),
         palette.text_secondary,
         TextAlign::Left,
         VAlign::Center,
     );
 
-    gfx.line(36.0, 416.0, 464.0, 416.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 470.0, 464.0, 470.0, palette.overlay(0.07), 1.0);
 
     // 快捷刷抖音（可选功能，默认关闭）。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 424.0, 260.0, 20.0),
-        Rect::new(36.0, 444.0, 360.0, 16.0),
+        Rect::new(36.0, 478.0, 260.0, 20.0),
+        Rect::new(36.0, 498.0, 360.0, 16.0),
         "快捷刷抖音",
         "可选功能，默认关闭；开启后快速打开应用内抖音窗口",
     );
-    let quick_track = Rect::new(414.0, 428.0, 42.0, 24.0);
+    let quick_track = Rect::new(414.0, 482.0, 42.0, 24.0);
     if view.hover == Some(PanelHit::QuickDouyin) || view.pressed == Some(PanelHit::QuickDouyin) {
         gfx.fill_round_rect(QUICK_DOUYIN_SWITCH_RECT, 14.0, palette.overlay(0.05));
     }
@@ -928,32 +984,32 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.fill_round_rect(quick_knob, 9.0, Color::rgb(0xFFFFFF));
     gfx.stroke_round_rect(quick_knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
 
-    gfx.line(36.0, 474.0, 464.0, 474.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 528.0, 464.0, 528.0, palette.overlay(0.07), 1.0);
 
     if let Some(error) = view.save_error {
         gfx.text(
             &format!("设置保存失败：{error}"),
             Font::Caption,
-            Rect::new(36.0, 486.0, 428.0, 16.0),
+            Rect::new(36.0, 540.0, 428.0, 16.0),
             error_color(light),
             TextAlign::Left,
             VAlign::Center,
         );
     } else {
-        gfx.fill_round_rect(Rect::new(36.0, 485.0, 6.0, 6.0), 3.0, accent);
+        gfx.fill_round_rect(Rect::new(36.0, 539.0, 6.0, 6.0), 3.0, accent);
         gfx.text(
             "显隐：Ctrl+Alt+Q / 顶部中央悬停唤出 · 右键打开设置",
             Font::Caption,
-            Rect::new(48.0, 480.0, 416.0, 14.0),
+            Rect::new(48.0, 534.0, 416.0, 14.0),
             palette.text_secondary,
             TextAlign::Left,
             VAlign::Center,
         );
-        gfx.fill_round_rect(Rect::new(36.0, 501.0, 6.0, 6.0), 3.0, accent);
+        gfx.fill_round_rect(Rect::new(36.0, 555.0, 6.0, 6.0), 3.0, accent);
         gfx.text(
             "媒体源优先：酷狗 / 网易云音乐 / QQ 音乐 高于其它媒体",
             Font::Caption,
-            Rect::new(48.0, 496.0, 416.0, 14.0),
+            Rect::new(48.0, 550.0, 416.0, 14.0),
             palette.text_secondary,
             TextAlign::Left,
             VAlign::Center,
@@ -1006,7 +1062,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
             gfx,
             "WinX",
             Font::Caption,
-            Rect::new(360.0, 538.0, 104.0, 20.0),
+            Rect::new(360.0, 592.0, 104.0, 20.0),
             palette.text_secondary,
         );
     }
@@ -1264,6 +1320,7 @@ pub(crate) fn render_preview_png(path: &Path, scale: f32, light: bool) -> Result
             monitor: MonitorChoice::Cursor,
             lyric_offset_ms: 200,
             quick_douyin: true,
+            show_audio_spectrum: true,
             island_visible: true,
             hover: Some(PanelHit::LyricsIsland),
             pressed: None,
@@ -1311,6 +1368,15 @@ mod tests {
                 true
             ),
             Some(PanelHit::Fullscreen)
+        );
+        assert_eq!(
+            hit_at(
+                AUDIO_SPECTRUM_SWITCH_RECT.x + 4.0,
+                AUDIO_SPECTRUM_SWITCH_RECT.y + 4.0,
+                true,
+                true
+            ),
+            Some(PanelHit::AudioSpectrum)
         );
         assert_eq!(
             hit_at(
@@ -1447,6 +1513,7 @@ mod tests {
             monitor: MonitorChoice::Cursor,
             lyric_offset_ms: 0,
             quick_douyin: false,
+            show_audio_spectrum: true,
             island_visible: false,
             hover: None,
             pressed: None,
@@ -1482,6 +1549,7 @@ mod tests {
             monitor: Arc::new(AtomicU8::new(MonitorChoice::Cursor.to_u8())),
             lyric_offset_ms: Arc::new(AtomicI32::new(0)),
             quick_douyin: Arc::new(AtomicBool::new(false)),
+            show_audio_spectrum: Arc::new(AtomicBool::new(true)),
             island_hwnd: Arc::new(AtomicIsize::new(0)),
             island_visible: Arc::new(AtomicBool::new(true)),
             data_dir: Mutex::new(dir.clone()),
@@ -1505,6 +1573,7 @@ mod tests {
                 monitor: MonitorChoice::Display3,
                 lyric_offset_ms: LYRIC_OFFSET_MAX_MS,
                 quick_douyin: false,
+                show_audio_spectrum: true,
             }
         );
         assert!(shared.island_visible.load(Ordering::SeqCst));
