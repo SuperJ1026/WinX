@@ -7,8 +7,7 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
     use windows::Win32::System::Registry::{
         RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
     };
-    const RUN_KEY: windows::core::PCWSTR =
-        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     const VALUE_NAME: windows::core::PCWSTR = w!("WinX");
 
     if enabled {

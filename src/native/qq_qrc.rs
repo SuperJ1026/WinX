@@ -513,12 +513,8 @@ pub(crate) fn parse_qrc_xml(xml: &str) -> Option<Lyrics> {
         ) else {
             continue;
         };
-        let (text, words) = super::lyrics::parse_word_tagged_line(
-            &rest[close + 1..],
-            start_ms,
-            '(',
-            ')',
-        );
+        let (text, words) =
+            super::lyrics::parse_word_tagged_line(&rest[close + 1..], start_ms, '(', ')');
         if text.is_empty() {
             continue;
         }
@@ -619,5 +615,34 @@ mod tests {
         let lyrics = parse_qrc_xml(xml).expect("应解析");
         assert_eq!(lyrics.lines[0].text, "Hello \"World\" (Live)");
         assert_eq!(lyrics.total_ms, Some(12_000));
+        // QRC 逐字标签同样保留为词级时间片段，普通括号 `(Live)` 不被误删。
+        let words = &lyrics.lines[0].words;
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].start_ms, 0);
+        assert_eq!(words[0].end_ms, 100);
+        assert_eq!(words[1].start_ms, 100);
+        assert_eq!(words[1].end_ms, 300);
+        assert_eq!(
+            &lyrics.lines[0].text[word_byte_range(
+                &lyrics.lines[0].text,
+                words[1].char_start,
+                words[1].char_end
+            )],
+            "(Live)"
+        );
+    }
+
+    fn word_byte_range(text: &str, char_start: usize, char_end: usize) -> std::ops::Range<usize> {
+        let start = text
+            .char_indices()
+            .nth(char_start)
+            .map(|(index, _)| index)
+            .unwrap_or(text.len());
+        let end = text
+            .char_indices()
+            .nth(char_end)
+            .map(|(index, _)| index)
+            .unwrap_or(text.len());
+        start..end
     }
 }

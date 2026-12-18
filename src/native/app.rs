@@ -636,18 +636,18 @@ impl IslandApp {
         expanded_flag.store(false, Ordering::SeqCst);
         let last_monitor_choice = MonitorChoice::from_u8(monitor.load(Ordering::SeqCst));
         let island_height = Arc::new(AtomicU32::new(ui.window_size().1.to_bits()));
-        let lyrics_overlay = match LyricsOverlay::start(Arc::clone(&island_height), media.audio_handle())
-        {
-            Ok(overlay) => {
-                overlay.set_lyric_offset_ms(offset_ms);
-                overlay.set_show_audio_spectrum(show_audio_spectrum.load(Ordering::SeqCst));
-                Some(overlay)
-            }
-            Err(error) => {
-                eprintln!("[winx] 启动顶层歌词窗口失败：{error}");
-                None
-            }
-        };
+        let lyrics_overlay =
+            match LyricsOverlay::start(Arc::clone(&island_height), media.audio_handle()) {
+                Ok(overlay) => {
+                    overlay.set_lyric_offset_ms(offset_ms);
+                    overlay.set_show_audio_spectrum(show_audio_spectrum.load(Ordering::SeqCst));
+                    Some(overlay)
+                }
+                Err(error) => {
+                    eprintln!("[winx] 启动顶层歌词窗口失败：{error}");
+                    None
+                }
+            };
         let hotkey_registered = register_toggle_hotkey(hwnd);
         if !hotkey_registered {
             eprintln!("[winx] 全局快捷键 Ctrl+Alt+Q 注册失败（可能已被其它程序占用）");

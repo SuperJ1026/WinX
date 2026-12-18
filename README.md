@@ -29,8 +29,8 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
   （与展开媒体面板共用同一份真实音频频谱数据），可在设置面板关闭（默认开启）。
 - 按下压扁（squish）与欠阻尼回弹；固定透明画布 + `UpdateLayeredWindow` 逐像素 alpha 合成，
   弹簧动画由 `DwmFlush` 对齐显示器刷新，静止时停止重绘。
-- 自适应明暗主题（跟随 Windows `AppsUseLightTheme`），暖金 / 赤陶品牌主题色
-  `#C8812D → #BE6A33 → #AC4F35`，不使用蓝紫色调。
+- 自适应明暗主题（默认跟随 Windows `AppsUseLightTheme`），可在设置面板切换为跟随系统 / 固定浅色 / 固定深色；
+  暖金 / 赤陶品牌主题色 `#C8812D → #BE6A33 → #AC4F35`，不使用蓝紫色调。
 
 ### 媒体 Live Activity（SMTC）
 
@@ -50,8 +50,11 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
   映射为 16 段对数频段（45 Hz–16 kHz）电平，约 30 Hz 刷新，经无锁原子数组共享给 UI 线程。
 - 展开媒体态最右侧绘制 16 根圆角频谱柱 + 峰值点，柱高完全跟随真实解析出的频段电平跳动，
   快起慢落并随封面主题色渐变；暂停/静音时电平归零自然回落到静止基线，不使用假动画。
-- 收起态歌词胶囊右侧绘制 8 根紧凑频谱柱（启用灵动岛内歌词时）；设置面板「音频频谱」开关可随时关闭，
-  默认开启，关闭后展开媒体态与歌词胶囊均不显示频谱并恢复原宽度布局（`settings.json` 键 `audioSpectrum`）。
+- 收起态歌词胶囊右侧绘制 8 根紧凑频谱柱（启用灵动岛内歌词时）；独立歌词胶囊（overlay 模式）同样显示真实频谱；
+  设置面板「音频频谱」开关可随时关闭，默认开启，关闭后展开媒体态与歌词胶囊均不显示频谱并恢复原宽度布局
+  （`settings.json` 键 `audioSpectrum`）。
+- 频谱采集按需运行：灵动岛隐藏、自动避让、媒体暂停或关闭频谱时暂停 WASAPI 回环会话并释放设备，
+  重新可见且播放时自动恢复，降低后台占用。
 - 无封面占位块里的 4 根均衡器同样改用这份真实频谱数据（合并为 4 组频段）；
   预览 PNG 使用的静态示例数据仅存在于离屏预览构造中。
 - 默认输出设备切换（扬声器/耳机/蓝牙）或设备失效时自动重建回环捕获会话；
@@ -59,7 +62,7 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
 
 ### 同步歌词
 
-- 本地歌词缓存解析：酷狗 `.krc`（固定密钥异或 + zlib + 去掉逐字标签）/ `.lrc`（多时间标签、`[offset]`），
+- 本地歌词缓存解析：酷狗 `.krc`（固定密钥异或 + zlib + 逐字时间标签）/ `.lrc`（多时间标签、`[offset]`），
   按歌手 + 标题匹配，离线只读。
 - QQ 音乐适配：优先读取客户端本地 QRC 歌词缓存（QMC1 异或 + 自定义 Triple-DES 变体 + zlib + 逐字时间戳 XML），
   按标题/歌手/专辑版本精确匹配；未命中时回退在线搜索与 LRC 接口，并校验版本避免串到 Live/录音室版本；
@@ -67,6 +70,10 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
 - 网易云音乐适配：SMTC 会话 + 本地 `cloudmusic.elog` 实时状态机双路径（兼容不注册 SMTC 的客户端版本）；
   本地 `playingList` 优先、在线歌词/封面兜底；解析客户端全局热键并用 `SendInput` 控制播放。
 - 逐字解密动画（约 0.65s）：扫描前端前显示随机符号并交叉淡入真实文字。
+- 逐字/逐词卡拉 OK 高亮：KRC `<offset,duration>` 与 QRC `(start,duration)` 解析为真实词级时间片段，
+  **与解密动画同时进行**：解密过程中已解锁文字立即用封面主题高亮色从左向右染色已唱部分，
+  解锁完成后继续平滑扫过；LRC 等行级歌词按行时间均匀扫描。
+  灵动岛内歌词（收起/展开）与独立歌词胶囊统一使用同一套渲染逻辑。
 - 歌词显示位置可切换：
   - **灵动岛内**（默认）：收起态胶囊按当前歌词行宽度平滑加宽（最多 384），展开态显示在歌手行；
   - **独立歌词胶囊**：位于灵动岛下方的置顶透明分层窗口，整窗鼠标穿透、随胶囊高度实时移动、悬停半透明淡出。
@@ -81,14 +88,17 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
 - **系统托盘**：运行时生成暖金/赤陶品牌图标；左键切换显隐，右键菜单提供「隐藏/显示灵动岛」
   「刷抖音（开启快捷刷抖音后）」「打开设置面板」「退出 WinX」；悬浮提示同步显示当前状态。
 - 右键点击灵动岛直接打开原生设置面板。
+- **单实例保护**：使用当前用户会话命名互斥体，重复启动时直接退出，避免多个灵动岛 / 托盘图标 / 音频采集线程。
 
 ### 原生独立设置面板
 
-- 纯 `winx-ui` 分层窗口 + Direct2D 绘制，不依赖 Tauri/WebView。
+- 纯 `winx-ui` 分层窗口 + Direct2D 绘制，不依赖 Tauri/WebView，标题栏显示当前版本号。
 - 设置项：
   - 歌词显示位置（灵动岛内 / 独立歌词胶囊）
   - 全屏时自动隐藏
   - 音频频谱（默认开启；关闭后隐藏媒体面板与歌词胶囊的跳动频谱）
+  - 主题模式（跟随系统 / 浅色 / 深色）
+  - 开机自动启动（默认关闭；写入当前用户 `HKCU\...\Run` 启动项）
   - 停靠显示器（跟随鼠标 / 主显示器 / 显示器 2-4）
   - 歌词偏移校准（-5000..5000 ms，50ms 步进）
   - 快捷刷抖音（默认关闭）
@@ -146,10 +156,11 @@ cargo build --release --bin winx
 | 灵动岛 | `open [expanded]` / `close` | 打开（可指定直接展开）/ 隐藏 |
 | 灵动岛 | `expand` / `collapse` / `toggle` | 展开 / 收起 / 切换 |
 | 状态 | `status` | 显示灵动岛、主题、媒体源、快捷抖音与 Toast 状态 |
-| 主题 | `theme [light\|dark\|system\|toggle]` | 切换明暗主题 |
+| 主题 | `theme [light\|dark\|system\|toggle]` | 切换明暗主题并持久化 |
 | 歌词 | `lyrics [island\|overlay\|toggle]` | 切换歌词显示位置 |
 | 歌词 | `offset [毫秒]` | 查看/设置歌词偏移校准（`offset reset` 归零） |
 | 频谱 | `spectrum [on\|off\|toggle]` | 开关展开媒体面板与歌词胶囊的真实音频频谱（默认开启） |
+| 启动 | `startup [on\|off\|toggle]` | 开关开机自动启动（当前用户启动项） |
 | 快捷抖音 | `douyin [on\|off\|toggle\|open]` | 开关快捷刷抖音 / 打开应用内抖音窗口 |
 | 显示 | `fullscreen [on\|off\|toggle]` | 全屏时自动隐藏避让 |
 | 显示 | `monitor [cursor\|primary\|display2..4]` | 切换停靠显示器 |
@@ -189,8 +200,10 @@ WinX/
 │     ├─ tray.rs               # 系统托盘图标与原生菜单
 │     ├─ lyrics_overlay.rs     # 独立顶层歌词胶囊窗口
 │     ├─ media.rs              # SMTC 媒体会话轮询、封面解码、优先级与模拟媒体源
-│     ├─ lyrics.rs             # 本地 KRC/LRC 解析与示例歌词
-│     ├─ lyric_anim.rs         # 歌词逐字解密动画共享工具
+│     ├─ lyrics.rs             # 本地 KRC/LRC/QRC 解析（含逐字词时间）与示例歌词
+│     ├─ lyric_anim.rs         # 歌词逐字解密 + 卡拉 OK 高亮共享工具
+│     ├─ autostart.rs          # 开机自启动注册表读写
+│     ├─ instance.rs           # 单实例命名互斥体保护
 │     ├─ accent.rs             # 封面主色提取
 │     ├─ app_icon.rs           # 来源应用图标解析兜底
 │     ├─ kugou_position.rs     # 酷狗 MSAA 只读进度读取
@@ -226,7 +239,7 @@ cargo doc -p winx-ui --no-deps --open
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets
-cargo test -p winx           # 96 项单元测试
+cargo test -p winx           # 101 项单元测试
 cargo test -p winx-ui        # 4 项单测 + 4 项文档测试
 cargo doc -p winx-ui --no-deps
 cargo run --example snapshot # 离屏渲染全部预览图到 target/winx-previews

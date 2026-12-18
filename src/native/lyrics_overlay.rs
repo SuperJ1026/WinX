@@ -539,9 +539,7 @@ impl LayeredApp for LyricsApp {
             line_end_ms: self.current_line_end_ms,
             words: &self.current_line_words,
         };
-        let spectrum = self
-            .show_spectrum
-            .then_some(&self.spectrum_display);
+        let spectrum = self.show_spectrum.then_some(&self.spectrum_display);
         draw_overlay(
             gfx,
             theme::is_light(),
@@ -823,8 +821,8 @@ fn draw_overlay_spectrum(
     let bars = OVERLAY_SPECTRUM_BARS;
     let gap = 1.6f32;
     let bar_w = ((rect.w - gap * (bars.saturating_sub(1)) as f32) / bars as f32).max(1.0);
-    for index in 0..bars {
-        let level = levels[index].clamp(0.0, 1.0);
+    for (index, level) in levels.iter().take(bars).enumerate() {
+        let level = level.clamp(0.0, 1.0);
         let height = (bar_w + (rect.h - bar_w) * level).clamp(bar_w, rect.h);
         let x = rect.x + index as f32 * (bar_w + gap);
         let y = rect.bottom() - height;
@@ -887,8 +885,8 @@ mod tests {
     #[test]
     fn controller_starts_hidden_and_shuts_down() {
         let height = Arc::new(AtomicU32::new(34.0f32.to_bits()));
-        let overlay = LyricsOverlay::start(height, AudioVisualizer::start())
-            .expect("歌词顶层窗口应能启动");
+        let overlay =
+            LyricsOverlay::start(height, AudioVisualizer::start()).expect("歌词顶层窗口应能启动");
         overlay.set_enabled(false);
         overlay.refresh_theme();
         overlay.notify_geometry();

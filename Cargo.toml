@@ -1,6 +1,6 @@
 [package]
 name = "winx"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "WinX — Windows 顶部灵动岛：纯 Rust / Win32 / Direct2D 原生桌面应用"
 license = "MIT"

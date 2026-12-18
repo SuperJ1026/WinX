@@ -83,8 +83,9 @@ pub(super) fn scramble_glyph(seed: u64, index: usize, progress: f32) -> &'static
 ///
 /// `text_x`/`text_y` 为行首与行矩形顶部（DIP），`line_height` 为行高；
 /// `text_color`/`highlight_color` 传入不透明基色，透明度统一由 `alpha` 控制。
-/// 解密动画期间按进度逐字解锁；解锁完成后若提供 `karaoke`，按逐字/逐词时间轴
-/// 用 `highlight_color` 从左向右平滑扫过已唱部分，LRC 无逐词时间时按行时间均匀扫描。
+/// 解密动画期间按进度逐字解锁；若提供 `karaoke`，卡拉 OK 扫过进度与解密动画**同时进行**：
+/// 已解锁文字立即按逐字/逐词时间轴用 `highlight_color` 从左向右染色（未唱部分保持基色），
+/// LRC 无逐词时间时按行时间均匀扫描。解锁完成后整行继续平滑卡拉 OK 高亮。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_decrypt_glyphs(
     gfx: &Gfx,
@@ -105,6 +106,9 @@ pub(super) fn draw_decrypt_glyphs(
         return;
     }
     let progress = progress.clamp(0.0, 1.0);
+    let sweep_x = karaoke
+        .map(|karaoke| karaoke_sweep_x(slots, karaoke))
+        .unwrap_or(0.0);
     if progress >= 1.0 {
         let total_width = slots.last().map(|slot| slot.x + slot.width).unwrap_or(0.0);
         let text_rect = Rect::new(text_x, text_y, total_width + 4.0, line_height);
@@ -116,25 +120,22 @@ pub(super) fn draw_decrypt_glyphs(
             TextAlign::Left,
             VAlign::Center,
         );
-        if let Some(karaoke) = karaoke {
-            let sweep_x = karaoke_sweep_x(slots, karaoke);
-            if sweep_x > 0.35 {
-                gfx.push_clip(Rect::new(
-                    text_x,
-                    text_y,
-                    sweep_x.min(total_width + 4.0),
-                    line_height,
-                ));
-                gfx.text(
-                    line_text,
-                    font,
-                    text_rect,
-                    highlight_color.with_alpha(alpha),
-                    TextAlign::Left,
-                    VAlign::Center,
-                );
-                gfx.pop_clip();
-            }
+        if sweep_x > 0.35 {
+            gfx.push_clip(Rect::new(
+                text_x,
+                text_y,
+                sweep_x.min(total_width + 4.0),
+                line_height,
+            ));
+            gfx.text(
+                line_text,
+                font,
+                text_rect,
+                highlight_color.with_alpha(alpha),
+                TextAlign::Left,
+                VAlign::Center,
+            );
+            gfx.pop_clip();
         }
         return;
     }
@@ -155,14 +156,29 @@ pub(super) fn draw_decrypt_glyphs(
         let last = &slots[prefix_count - 1];
         let prefix_width = last.x + last.width;
         let prefix = &line_text[..last.byte_end];
+        let prefix_rect = Rect::new(text_x, text_y, prefix_width + 4.0, line_height);
         gfx.text(
             prefix,
             font,
-            Rect::new(text_x, text_y, prefix_width + 4.0, line_height),
+            prefix_rect,
             text_color.with_alpha(alpha),
             TextAlign::Left,
             VAlign::Center,
         );
+        // 卡拉 OK 已唱部分与解密动画同时渲染：已在色带内的解锁前缀立即用高亮色。
+        let highlighted = sweep_x.min(prefix_width);
+        if highlighted > 0.35 {
+            gfx.push_clip(Rect::new(text_x, text_y, highlighted, line_height));
+            gfx.text(
+                prefix,
+                font,
+                prefix_rect,
+                highlight_color.with_alpha(alpha),
+                TextAlign::Left,
+                VAlign::Center,
+            );
+            gfx.pop_clip();
+        }
     }
 
     for (index, slot) in slots.iter().enumerate().skip(prefix_count) {
@@ -170,11 +186,12 @@ pub(super) fn draw_decrypt_glyphs(
             continue;
         }
         let local = ((front - index as f32) / fade_chars).clamp(0.0, 1.0);
+        let glyph_rect = Rect::new(text_x + slot.x, text_y, slot.width + 1.5, line_height);
         if local <= 0.0 {
             gfx.text(
                 scramble_glyph(seed, index, progress),
                 font,
-                Rect::new(text_x + slot.x, text_y, slot.width + 1.5, line_height),
+                glyph_rect,
                 highlight_color.with_alpha(0.78 * alpha),
                 TextAlign::Center,
                 VAlign::Center,
@@ -185,7 +202,7 @@ pub(super) fn draw_decrypt_glyphs(
                 gfx.text(
                     scramble_glyph(seed, index, progress),
                     font,
-                    Rect::new(text_x + slot.x, text_y, slot.width + 1.5, line_height),
+                    glyph_rect,
                     highlight_color.with_alpha(0.78 * alpha * (1.0 - eased_local)),
                     TextAlign::Center,
                     VAlign::Center,
@@ -194,14 +211,45 @@ pub(super) fn draw_decrypt_glyphs(
             if eased_local > 0.03 {
                 let mut buffer = [0u8; 4];
                 let glyph = slot.ch.encode_utf8(&mut buffer);
-                gfx.text(
-                    glyph,
-                    font,
-                    Rect::new(text_x + slot.x, text_y, slot.width + 1.5, line_height),
-                    text_color.with_alpha(alpha * eased_local),
-                    TextAlign::Left,
-                    VAlign::Center,
-                );
+                let reveal_alpha = alpha * eased_local;
+                // 该字形已全部落在卡拉 OK 色带内直接高亮；跨越扫描边缘时裁剪叠加高亮。
+                if sweep_x >= slot.x + slot.width {
+                    gfx.text(
+                        glyph,
+                        font,
+                        glyph_rect,
+                        highlight_color.with_alpha(reveal_alpha),
+                        TextAlign::Left,
+                        VAlign::Center,
+                    );
+                } else {
+                    gfx.text(
+                        glyph,
+                        font,
+                        glyph_rect,
+                        text_color.with_alpha(reveal_alpha),
+                        TextAlign::Left,
+                        VAlign::Center,
+                    );
+                    let highlighted_width = (sweep_x - slot.x).clamp(0.0, slot.width + 1.5);
+                    if highlighted_width > 0.35 {
+                        gfx.push_clip(Rect::new(
+                            text_x + slot.x,
+                            text_y,
+                            highlighted_width,
+                            line_height,
+                        ));
+                        gfx.text(
+                            glyph,
+                            font,
+                            glyph_rect,
+                            highlight_color.with_alpha(reveal_alpha),
+                            TextAlign::Left,
+                            VAlign::Center,
+                        );
+                        gfx.pop_clip();
+                    }
+                }
             }
         }
     }
@@ -212,13 +260,8 @@ fn karaoke_sweep_x(slots: &[GlyphSlot], karaoke: KaraokeState<'_>) -> f32 {
     if slots.is_empty() || karaoke.position_ms <= karaoke.line_start_ms {
         return 0.0;
     }
-    let total_width = slots
-        .last()
-        .map(|slot| slot.x + slot.width)
-        .unwrap_or(0.0);
-    if karaoke.line_end_ms > karaoke.line_start_ms
-        && karaoke.position_ms >= karaoke.line_end_ms
-    {
+    let total_width = slots.last().map(|slot| slot.x + slot.width).unwrap_or(0.0);
+    if karaoke.line_end_ms > karaoke.line_start_ms && karaoke.position_ms >= karaoke.line_end_ms {
         return total_width;
     }
     for (index, slot) in slots.iter().enumerate() {
@@ -304,5 +347,104 @@ mod tests {
         // 同一进度下结果可重复（无随机状态依赖），不同进度会刷新乱码。
         assert_eq!(scramble_glyph(seed, 3, 0.2), scramble_glyph(seed, 3, 0.2));
         assert_ne!(scramble_glyph(seed, 3, 0.2), scramble_glyph(seed, 3, 0.8));
+    }
+
+    #[test]
+    fn karaoke_sweep_follows_word_timing_and_line_fallback() {
+        let gfx = Gfx::new_layered(640, 120, 96.0).unwrap();
+        let (slots, total) = layout_slots(&gfx, "abc", Font::TitleLarge);
+        let words = [
+            LyricWord {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                char_start: 0,
+                char_end: 2,
+            },
+            LyricWord {
+                start_ms: 3_000,
+                end_ms: 4_000,
+                char_start: 2,
+                char_end: 3,
+            },
+        ];
+        let at = |position_ms: u64| {
+            karaoke_sweep_x(
+                &slots,
+                KaraokeState {
+                    position_ms,
+                    line_start_ms: 1_000,
+                    line_end_ms: 4_500,
+                    words: &words,
+                },
+            )
+        };
+        assert_eq!(at(500), 0.0);
+        // 词 0 覆盖 char 0..2（每字 500ms）：1250ms 扫过首字一半，1500ms 到达次字起点。
+        let first = slots[0].x + slots[0].width * 0.5;
+        assert!((at(1_250) - first).abs() < 0.05);
+        assert!((at(1_500) - slots[1].x).abs() < 0.05);
+        // 2000ms 时词 0 完成，应到达 char 2 起始位置。
+        assert!((at(2_000) - slots[2].x).abs() < 0.05);
+        // 词间空档（2000..3000）停在下一词起点；3500ms 扫过最后一词一半。
+        let expected_last = slots[2].x + slots[2].width * 0.5;
+        assert!((at(3_500) - expected_last).abs() < 0.05);
+        assert!((at(4_500) - total).abs() < 0.05);
+
+        // LRC 无逐词数据：按行时间在整行字符上均匀扫描。
+        let fallback: [LyricWord; 0] = [];
+        let lrc_at = |position_ms: u64| {
+            karaoke_sweep_x(
+                &slots,
+                KaraokeState {
+                    position_ms,
+                    line_start_ms: 1_000,
+                    line_end_ms: 4_000,
+                    words: &fallback,
+                },
+            )
+        };
+        assert_eq!(lrc_at(500), 0.0);
+        assert!((lrc_at(1_000) - 0.0).abs() < 0.05);
+        let expected_mid = slots[1].x + slots[1].width * 0.5;
+        assert!((lrc_at(2_500) - expected_mid).abs() < 0.05);
+        assert!((lrc_at(4_000) - total).abs() < 0.05);
+    }
+
+    #[test]
+    fn decrypt_animation_renders_karaoke_highlight_concurrently() {
+        let gfx = Gfx::new_layered(320, 60, 96.0).unwrap();
+        let text = "街灯一盏慢慢亮";
+        let (slots, _) = layout_slots(&gfx, text, Font::TitleLarge);
+        let words = [LyricWord {
+            start_ms: 1_000,
+            end_ms: 3_000,
+            char_start: 0,
+            char_end: 7,
+        }];
+        gfx.begin_draw();
+        gfx.clear(Color::new(0.0, 0.0, 0.0, 0.0));
+        // 解密中段（progress < 1）同时传入卡拉 OK 状态：已解锁前缀应可立即染色。
+        draw_decrypt_glyphs(
+            &gfx,
+            text,
+            &slots,
+            Font::TitleLarge,
+            10.0,
+            18.0,
+            24.0,
+            Color::rgb(0xFFFFFF),
+            Color::rgb(0xFF8800),
+            1.0,
+            0.42,
+            line_seed(1_000, text),
+            Some(KaraokeState {
+                position_ms: 1_500,
+                line_start_ms: 1_000,
+                line_end_ms: 3_000,
+                words: &words,
+            }),
+        );
+        assert!(gfx.end_draw().is_ok());
+        assert!(gfx.sample_alpha(40, 30).unwrap() > 0);
     }
 }

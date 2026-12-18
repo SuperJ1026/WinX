@@ -195,9 +195,7 @@ pub(crate) fn parse_word_tagged_line(
     let mut pending: Option<(u64, u64)> = None;
     let mut active: Option<LyricWord> = None;
 
-    let finalize = |active: &mut Option<LyricWord>,
-                    words: &mut Vec<LyricWord>,
-                    char_end: usize| {
+    let finalize = |active: &mut Option<LyricWord>, words: &mut Vec<LyricWord>, char_end: usize| {
         if let Some(mut word) = active.take() {
             word.char_end = char_end;
             if word.char_end > word.char_start {
@@ -210,7 +208,7 @@ pub(crate) fn parse_word_tagged_line(
         if ch == open {
             let mut inner = String::new();
             let mut closed = false;
-            while let Some(inner_ch) = chars.next() {
+            for inner_ch in chars.by_ref() {
                 if inner_ch == close {
                     closed = true;
                     break;
@@ -226,7 +224,10 @@ pub(crate) fn parse_word_tagged_line(
                 }
             }
             // 非法或未闭合的标签按普通文本保留。
-            for literal_ch in std::iter::once(open).chain(inner.chars()).chain(closed.then_some(close)) {
+            for literal_ch in std::iter::once(open)
+                .chain(inner.chars())
+                .chain(closed.then_some(close))
+            {
                 output.push(literal_ch);
                 char_count += 1;
                 if let Some((start_ms, end_ms)) = pending {
@@ -267,8 +268,14 @@ pub(crate) fn parse_word_tagged_line(
     let leading_chars = output.chars().take_while(|ch| ch.is_whitespace()).count();
     let trimmed_chars = trimmed.chars().count();
     for word in &mut words {
-        word.char_start = word.char_start.saturating_sub(leading_chars).min(trimmed_chars);
-        word.char_end = word.char_end.saturating_sub(leading_chars).min(trimmed_chars);
+        word.char_start = word
+            .char_start
+            .saturating_sub(leading_chars)
+            .min(trimmed_chars);
+        word.char_end = word
+            .char_end
+            .saturating_sub(leading_chars)
+            .min(trimmed_chars);
     }
     words.retain(|word| word.char_start < word.char_end);
     (trimmed.to_string(), words)
@@ -778,6 +785,17 @@ mod tests {
         assert_eq!(lyrics.lines.len(), 3);
         assert_eq!(lyrics.lines[0].text, "Zkaaai");
         assert_eq!(lyrics.lines[1].text, "Falling leaves");
+        // KRC 逐字标签解析为真实词级时间片段（相对行起点转为绝对时间）。
+        let words = &lyrics.lines[1].words;
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].char_start, 0);
+        assert_eq!(words[0].char_end, 8);
+        assert_eq!(words[0].start_ms, 7_445);
+        assert_eq!(words[0].end_ms, 7_880);
+        assert_eq!(words[1].char_start, 8);
+        assert_eq!(words[1].char_end, 14);
+        assert_eq!(words[1].start_ms, 7_880);
+        assert_eq!(words[1].end_ms, 8_624);
         assert_eq!(lyrics.current_text(0), Some("Zkaaai"));
         assert_eq!(lyrics.current_text(8_000), Some("Falling leaves"));
         assert_eq!(lyrics.current_text(20_000), Some("Like my"));

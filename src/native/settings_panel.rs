@@ -748,7 +748,10 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         VAlign::Center,
     );
     gfx.text(
-        concat!("Windows 灵动岛 · 原生设置面板 · v", env!("CARGO_PKG_VERSION")),
+        concat!(
+            "Windows 灵动岛 · 原生设置面板 · v",
+            env!("CARGO_PKG_VERSION")
+        ),
         Font::Caption,
         Rect::new(86.0, 53.0, 370.0, 16.0),
         palette.text_secondary,
@@ -958,12 +961,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     };
     let auto_start_knob = Rect::new(auto_start_knob_x, auto_start_track.y + 3.0, 18.0, 18.0);
     gfx.fill_round_rect(auto_start_knob, 9.0, Color::rgb(0xFFFFFF));
-    gfx.stroke_round_rect(
-        auto_start_knob,
-        9.0,
-        Color::rgba(0x000000, 0.10),
-        0.8,
-    );
+    gfx.stroke_round_rect(auto_start_knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
 
     gfx.line(36.0, 344.0, 464.0, 344.0, palette.overlay(0.07), 1.0);
 
@@ -1501,6 +1499,33 @@ mod tests {
         );
         assert_eq!(
             hit_at(
+                THEME_SYSTEM_RECT.x + 4.0,
+                THEME_SYSTEM_RECT.y + 4.0,
+                true,
+                true
+            ),
+            Some(PanelHit::Theme(ThemeChoice::System))
+        );
+        assert_eq!(
+            hit_at(
+                THEME_LIGHT_RECT.x + 4.0,
+                THEME_LIGHT_RECT.y + 4.0,
+                true,
+                true
+            ),
+            Some(PanelHit::Theme(ThemeChoice::Light))
+        );
+        assert_eq!(
+            hit_at(
+                AUTO_START_SWITCH_RECT.x + 4.0,
+                AUTO_START_SWITCH_RECT.y + 4.0,
+                true,
+                true
+            ),
+            Some(PanelHit::AutoStart)
+        );
+        assert_eq!(
+            hit_at(
                 QUICK_DOUYIN_SWITCH_RECT.x + 4.0,
                 QUICK_DOUYIN_SWITCH_RECT.y + 4.0,
                 true,
@@ -1689,6 +1714,10 @@ mod tests {
         shared
             .monitor
             .store(MonitorChoice::Display3.to_u8(), Ordering::SeqCst);
+        shared
+            .theme_mode
+            .store(ThemeChoice::Dark.to_u8(), Ordering::SeqCst);
+        shared.auto_start.store(true, Ordering::SeqCst);
         shared.save().expect("应保存设置");
         assert_eq!(
             settings::load(&dir),
@@ -1699,8 +1728,8 @@ mod tests {
                 lyric_offset_ms: LYRIC_OFFSET_MAX_MS,
                 quick_douyin: false,
                 show_audio_spectrum: true,
-                theme_mode: ThemeChoice::System,
-                auto_start: false,
+                theme_mode: ThemeChoice::Dark,
+                auto_start: true,
             }
         );
         assert!(shared.island_visible.load(Ordering::SeqCst));

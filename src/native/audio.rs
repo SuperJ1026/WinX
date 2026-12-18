@@ -120,11 +120,9 @@ impl AudioVisualizer {
 
     /// 开启/暂停采集线程：关闭时释放 WASAPI 回环会话并发布全 0，重新开启后自动恢复。
     pub fn set_active(&self, active: bool) {
-        let was_active = self.shared.active.swap(active, Ordering::Relaxed);
+        self.shared.active.store(active, Ordering::Relaxed);
         if !active {
             self.shared.publish([0.0; SPECTRUM_BANDS]);
-        } else if !was_active {
-            // 唤醒处于空闲休眠的采集线程（轮询间隔 33ms，无需额外同步原语）。
         }
     }
 }
@@ -634,5 +632,16 @@ mod tests {
         drop(visualizer);
         // 线程在轮询/重连休眠时按 8ms 片检查停止标志，应能迅速回收。
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deactivating_visualizer_publishes_zeros() {
+        let visualizer = AudioVisualizer::start();
+        visualizer.shared.publish([0.5; SPECTRUM_BANDS]);
+        visualizer.set_active(false);
+        assert!(visualizer.snapshot().iter().all(|&level| level == 0.0));
+        assert!(!visualizer.shared.active.load(Ordering::Relaxed));
+        visualizer.set_active(true);
+        assert!(visualizer.shared.active.load(Ordering::Relaxed));
     }
 }

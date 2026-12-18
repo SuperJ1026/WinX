@@ -136,7 +136,8 @@ impl ThemeChoice {
 
 /// 灵动岛停靠显示器选择。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MonitorChoice {    /// 跟随鼠标所在显示器（显示时确定，保持原有行为）。
+pub enum MonitorChoice {
+    /// 跟随鼠标所在显示器（显示时确定，保持原有行为）。
     #[default]
     Cursor,
     /// 主显示器。
@@ -486,7 +487,9 @@ mod tests {
         assert!(settings
             .apply_patch(&json!({ "themeMode": "neon" }))
             .is_err());
-        assert!(settings.apply_patch(&json!({ "autoStart": "yes" })).is_err());
+        assert!(settings
+            .apply_patch(&json!({ "autoStart": "yes" }))
+            .is_err());
         let json = settings.to_json();
         assert_eq!(json["hideOnFullscreen"], json!(false));
         assert_eq!(json["monitor"], json!("display2"));
