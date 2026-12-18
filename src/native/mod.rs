@@ -49,7 +49,7 @@ mod ui;
 #[cfg(target_os = "windows")]
 pub use app::NativeWindow;
 #[cfg(target_os = "windows")]
-pub use douyin_window::open_quick_douyin_window;
+pub use douyin_window::{open_quick_douyin_window, set_webview_data_dir};
 #[cfg(target_os = "windows")]
 pub use media::MediaCommand;
 #[cfg(target_os = "windows")]
@@ -84,6 +84,9 @@ pub fn open_quick_douyin_window() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
+pub fn set_webview_data_dir(_dir: std::path::PathBuf) {}
+
+#[cfg(not(target_os = "windows"))]
 pub struct NativeWindow;
 
 #[cfg(not(target_os = "windows"))]
@@ -115,6 +118,8 @@ impl NativeWindow {
     }
 
     pub fn set_quick_douyin(&self, _enabled: bool) {}
+
+    pub fn set_show_audio_spectrum(&self, _enabled: bool) {}
 
     pub fn set_display_settings(
         &self,

@@ -8,14 +8,16 @@
 //! 可选的「快捷刷抖音」窗口按需使用系统 WebView2 运行时加载抖音网页。
 
 mod native;
-mod settings;
+pub mod settings;
 mod theme;
 pub mod toast_api;
 
 #[cfg(target_os = "windows")]
 mod console;
 
-pub use native::WinxToastController;
+pub use native::{
+    open_quick_douyin_window, set_webview_data_dir, NativeWindow, WinxToastController,
+};
 pub use theme::{refresh_system_theme, set_theme_mode};
 
 fn apply_settings_to_window(window: &native::NativeWindow, settings: settings::WinxSettings) {

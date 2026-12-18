@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -300,7 +301,25 @@ fn init_webview(hwnd: HWND) -> Result<(), String> {
     Ok(())
 }
 
+/// 覆盖快捷抖音 WebView2 用户数据目录（默认 `%LOCALAPPDATA%\WinX\EBWebView`）。
+/// 供嵌入方复用已有登录态目录；未设置时保持 WinX 独立默认值。
+static WEBVIEW_DATA_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+pub fn set_webview_data_dir(dir: PathBuf) {
+    let slot = WEBVIEW_DATA_DIR.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
+}
+
 fn webview_data_dir() -> PathBuf {
+    if let Some(slot) = WEBVIEW_DATA_DIR.get() {
+        let configured = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(dir) = configured {
+            return dir;
+        }
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
