@@ -18,8 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WM_APP};
 use winx_ui::gfx::{Color, Font, Gfx, GlowKind, Rect};
 use winx_ui::{render_to_png, LayeredApp, LayeredWindow, WindowEnv, WindowSpec};
 
-use super::lyric_anim::{draw_decrypt_glyphs, layout_slots, line_seed, GlyphSlot, DECRYPT_SECS};
-use super::lyrics::Lyrics;
+use super::audio::{AudioVisualizer, SPECTRUM_BANDS};
+use super::lyric_anim::{
+    draw_decrypt_glyphs, layout_slots, line_seed, GlyphSlot, KaraokeState, DECRYPT_SECS,
+};
+use super::lyrics::{LyricWord, Lyrics};
 use super::media::MediaSnapshot;
 use super::ui::fit_text_ellipsis;
 use crate::theme;
@@ -35,7 +38,11 @@ const PILL_RADIUS: f32 = 18.0;
 const PILL_PADDING_X: f32 = 26.0;
 const MIN_PILL_W: f32 = 160.0;
 const MAX_TEXT_W: f32 = 720.0;
-const MAX_PILL_W: f32 = MAX_TEXT_W + PILL_PADDING_X * 2.0;
+/// 独立歌词胶囊右侧紧凑频谱区（与歌词文本并排）。
+const OVERLAY_SPECTRUM_W: f32 = 30.0;
+const OVERLAY_SPECTRUM_H: f32 = 16.0;
+const OVERLAY_SPECTRUM_GAP: f32 = 12.0;
+const OVERLAY_SPECTRUM_BARS: usize = 8;
 const LYRIC_FONT: Font = Font::TitleLarge;
 /// 普通状态歌词胶囊不透明度（表面渐变本身再乘以该值，做到半透明玻璃）。
 const PILL_OPACITY: f32 = 0.62;
@@ -45,7 +52,8 @@ const PILL_HOVER_OPACITY: f32 = 0.05;
 const HOVER_EASE_RATE: f32 = 14.0;
 
 const TIMER_TICK_ID: usize = 20;
-const TIMER_TICK_INTERVAL: u32 = 80;
+/// 33ms：播放中驱动逐字卡拉 OK 扫过与真实频谱刷新（约 30fps）。
+const TIMER_TICK_INTERVAL: u32 = 33;
 const WM_APP_LYRICS_SYNC: u32 = WM_APP + 12;
 const WM_APP_LYRICS_THEME: u32 = WM_APP + 13;
 const WM_APP_LYRICS_GEOMETRY: u32 = WM_APP + 14;
@@ -54,6 +62,7 @@ const WM_APP_LYRICS_OFFSET: u32 = WM_APP + 15;
 #[derive(Clone)]
 struct OverlayShared {
     enabled: bool,
+    show_audio_spectrum: bool,
     snapshot: MediaSnapshot,
     lyric_offset_ms: i64,
     /// 灵动岛当前显示器中心点（物理像素）；用于把独立歌词窗口对齐到同一块屏幕。
@@ -70,16 +79,20 @@ impl LyricsOverlay {
     /// 创建隐藏的顶层歌词窗口线程。
     ///
     /// `island_height` 为灵动岛逻辑高度（f32 bits），歌词窗口据此跟随在灵动岛下方移动。
-    pub fn start(island_height: Arc<AtomicU32>) -> Result<Self, String> {
+    pub fn start(
+        island_height: Arc<AtomicU32>,
+        audio: Arc<AudioVisualizer>,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Mutex::new(OverlayShared {
             enabled: false,
+            show_audio_spectrum: true,
             snapshot: MediaSnapshot::default(),
             lyric_offset_ms: 0,
             monitor_point: None,
         }));
         let thread_shared = Arc::clone(&shared);
         let window = LayeredWindow::spawn("winx-lyrics-ui", lyrics_spec(), move |_init| {
-            Ok(LyricsApp::new(thread_shared, island_height))
+            Ok(LyricsApp::new(thread_shared, island_height, audio))
         })?;
         Ok(Self { shared, window })
     }
@@ -99,6 +112,20 @@ impl LyricsOverlay {
             guard.enabled = enabled;
         }
         self.window.post(WM_APP_LYRICS_SYNC, 0, 0);
+    }
+
+    /// 同步「音频频谱」开关（关闭后歌词胶囊不再显示右侧频谱）。
+    pub fn set_show_audio_spectrum(&self, enabled: bool) {
+        let changed = if let Ok(mut guard) = self.shared.lock() {
+            let changed = guard.show_audio_spectrum != enabled;
+            guard.show_audio_spectrum = enabled;
+            changed
+        } else {
+            false
+        };
+        if changed {
+            self.window.post(WM_APP_LYRICS_SYNC, 0, 0);
+        }
     }
 
     /// 主题变化时通知歌词窗口重绘。
@@ -149,11 +176,26 @@ fn lyrics_spec() -> WindowSpec {
     }
 }
 
+fn overlay_spectrum_reserve(show_spectrum: bool) -> f32 {
+    if show_spectrum {
+        OVERLAY_SPECTRUM_GAP + OVERLAY_SPECTRUM_W
+    } else {
+        0.0
+    }
+}
+
+fn overlay_pill_width(total_width: f32, reserve: f32) -> f32 {
+    let max_pill_w = MAX_TEXT_W + PILL_PADDING_X * 2.0 + reserve;
+    (total_width + PILL_PADDING_X * 2.0 + reserve).clamp(MIN_PILL_W, max_pill_w.max(MIN_PILL_W))
+}
+
 struct LyricsApp {
     shared: Arc<Mutex<OverlayShared>>,
     island_height: Arc<AtomicU32>,
+    audio: Arc<AudioVisualizer>,
     theme_version: u64,
     enabled: bool,
+    show_spectrum: bool,
     active: bool,
     base_position_ms: u64,
     base_instant: Instant,
@@ -162,6 +204,8 @@ struct LyricsApp {
     lyrics: Option<Arc<Lyrics>>,
     current_line: String,
     current_line_start: u64,
+    current_line_end_ms: u64,
+    current_line_words: Vec<LyricWord>,
     line_text: String,
     line_seed: u64,
     slots: Vec<GlyphSlot>,
@@ -172,6 +216,7 @@ struct LyricsApp {
     lyric_position_offset_ms: u64,
     accent: Option<[u8; 3]>,
     last_monitor_point: Option<(i32, i32)>,
+    spectrum_display: [f32; OVERLAY_SPECTRUM_BARS],
     /// 悬停目标（0.0 普通 / 1.0 光标位于歌词胶囊上）。
     hover_target: f32,
     /// 平滑过渡后的悬停程度。
@@ -179,17 +224,29 @@ struct LyricsApp {
 }
 
 impl LyricsApp {
-    fn new(shared: Arc<Mutex<OverlayShared>>, island_height: Arc<AtomicU32>) -> Self {
-        let (snapshot, lyric_offset_ms) = shared
+    fn new(
+        shared: Arc<Mutex<OverlayShared>>,
+        island_height: Arc<AtomicU32>,
+        audio: Arc<AudioVisualizer>,
+    ) -> Self {
+        let (snapshot, lyric_offset_ms, show_spectrum) = shared
             .lock()
-            .map(|guard| (guard.snapshot.clone(), guard.lyric_offset_ms))
+            .map(|guard| {
+                (
+                    guard.snapshot.clone(),
+                    guard.lyric_offset_ms,
+                    guard.show_audio_spectrum,
+                )
+            })
             .unwrap_or_default();
         let last_island_height = f32::from_bits(island_height.load(Ordering::Relaxed));
         Self {
             shared,
             island_height,
+            audio,
             theme_version: theme::theme_version(),
             enabled: false,
+            show_spectrum,
             active: snapshot.active,
             base_position_ms: snapshot.position_ms,
             base_instant: Instant::now(),
@@ -199,6 +256,8 @@ impl LyricsApp {
             accent: snapshot.accent.map(|accent| accent.primary),
             current_line: String::new(),
             current_line_start: 0,
+            current_line_end_ms: 0,
+            current_line_words: Vec::new(),
             line_text: String::new(),
             line_seed: 0,
             slots: Vec::new(),
@@ -208,6 +267,7 @@ impl LyricsApp {
             lyric_offset_ms,
             lyric_position_offset_ms: snapshot.lyric_position_offset_ms,
             last_monitor_point: None,
+            spectrum_display: [0.0; OVERLAY_SPECTRUM_BARS],
             hover_target: 0.0,
             hover_value: 0.0,
         }
@@ -239,6 +299,8 @@ impl LyricsApp {
     fn clear_line(&mut self) {
         self.current_line.clear();
         self.current_line_start = 0;
+        self.current_line_end_ms = 0;
+        self.current_line_words.clear();
         self.line_text.clear();
         self.line_seed = 0;
         self.slots.clear();
@@ -260,19 +322,30 @@ impl LyricsApp {
         self.line_total_width = total_width;
     }
 
-    /// 根据当前播放位置检查歌词行；行变化时重建布局并从头播放解密动画。
-    fn sync_line(&mut self, env: &mut WindowEnv) -> bool {
-        let position = (self.current_position_ms() as i64
+    fn lookup_position_ms(&self) -> u64 {
+        (self.current_position_ms() as i64
             + self.lyric_offset_ms
             + self.lyric_position_offset_ms as i64)
-            .max(0) as u64;
+            .max(0) as u64
+    }
+
+    /// 根据当前播放位置检查歌词行；行变化时重建布局并从头播放解密动画。
+    fn sync_line(&mut self, env: &mut WindowEnv) -> bool {
+        let position = self.lookup_position_ms();
         let next = self
             .lyrics
             .as_ref()
             .and_then(|lyrics| lyrics.line_at(position))
             .filter(|line| !line.text.trim().is_empty())
-            .map(|line| (line.start_ms, line.text.clone()));
-        let Some((start_ms, text)) = next else {
+            .map(|line| {
+                (
+                    line.start_ms,
+                    line.end_ms,
+                    line.text.clone(),
+                    line.words.clone(),
+                )
+            });
+        let Some((start_ms, end_ms, text, words)) = next else {
             let had_line = !self.current_line.is_empty();
             if had_line {
                 self.clear_line();
@@ -282,12 +355,53 @@ impl LyricsApp {
         if self.current_line != text || self.current_line_start != start_ms {
             self.current_line = text.clone();
             self.current_line_start = start_ms;
+            self.current_line_end_ms = end_ms;
+            self.current_line_words = words;
             self.line_seed = line_seed(start_ms, &text);
             self.rebuild_layout(env);
             self.anim_elapsed = 0.0;
             return true;
         }
         false
+    }
+
+    /// 刷新右侧真实频谱：从共享 WASAPI 回环分析器读取 16 段并合并为 8 根紧凑柱。
+    /// 返回是否有可见变化。
+    fn advance_spectrum(&mut self, dt: f32) -> bool {
+        let mut target = [0.0f32; OVERLAY_SPECTRUM_BARS];
+        if self.show_spectrum && self.enabled && self.active && self.playing {
+            let bands = self.audio.snapshot();
+            let group = (SPECTRUM_BANDS / OVERLAY_SPECTRUM_BARS).max(1);
+            for (index, target_slot) in target.iter_mut().enumerate() {
+                let start = index * group;
+                let end = if index + 1 == OVERLAY_SPECTRUM_BARS {
+                    SPECTRUM_BANDS
+                } else {
+                    ((index + 1) * group).min(SPECTRUM_BANDS)
+                };
+                *target_slot = bands[start.min(SPECTRUM_BANDS - 1)..end.max(start + 1)]
+                    .iter()
+                    .cloned()
+                    .fold(0.0f32, f32::max);
+            }
+        }
+        let dt = dt.clamp(0.0, 0.25);
+        let mut changed = false;
+        for index in 0..OVERLAY_SPECTRUM_BARS {
+            let current = self.spectrum_display[index];
+            let target = target[index].clamp(0.0, 1.0);
+            let rate = if target > current { 38.0 } else { 9.0 };
+            let factor = 1.0 - (-dt * rate).exp();
+            let mut next = (current + (target - current) * factor).clamp(0.0, 1.0);
+            if next < 0.006 {
+                next = 0.0;
+            }
+            if (next - current).abs() > 0.0005 {
+                changed = true;
+            }
+            self.spectrum_display[index] = next;
+        }
+        changed
     }
 
     fn update_timer(&mut self, env: &mut WindowEnv) {
@@ -309,8 +423,8 @@ impl LyricsApp {
                 let scale = env.scale().max(0.25);
                 let local_x = (point.x - window_x) as f32 / scale;
                 let local_y = (point.y - window_y) as f32 / scale;
-                let pill_w =
-                    (self.line_total_width + PILL_PADDING_X * 2.0).clamp(MIN_PILL_W, MAX_PILL_W);
+                let reserve = overlay_spectrum_reserve(self.show_spectrum);
+                let pill_w = overlay_pill_width(self.line_total_width, reserve);
                 let pill_x = (CANVAS_W - pill_w) * 0.5;
                 Rect::new(pill_x, PILL_Y, pill_w, PILL_H).contains(local_x, local_y)
             } else {
@@ -340,12 +454,22 @@ impl LyricsApp {
     }
 
     fn apply_model(&mut self, env: &mut WindowEnv, enabled: bool, snapshot: MediaSnapshot) {
-        let (lyric_offset_ms, monitor_point) = self
+        let (lyric_offset_ms, monitor_point, show_spectrum) = self
             .shared
             .lock()
-            .map(|guard| (guard.lyric_offset_ms, guard.monitor_point))
-            .unwrap_or((0, None));
+            .map(|guard| {
+                (
+                    guard.lyric_offset_ms,
+                    guard.monitor_point,
+                    guard.show_audio_spectrum,
+                )
+            })
+            .unwrap_or((0, None, true));
         self.enabled = enabled;
+        self.show_spectrum = show_spectrum;
+        if !show_spectrum {
+            self.spectrum_display = [0.0; OVERLAY_SPECTRUM_BARS];
+        }
         self.theme_version = theme::theme_version();
         self.base_position_ms = snapshot.position_ms;
         self.base_instant = Instant::now();
@@ -409,6 +533,15 @@ impl LayeredApp for LyricsApp {
             return;
         }
         let progress = (self.anim_elapsed / DECRYPT_SECS).clamp(0.0, 1.0) as f32;
+        let karaoke = KaraokeState {
+            position_ms: self.lookup_position_ms(),
+            line_start_ms: self.current_line_start,
+            line_end_ms: self.current_line_end_ms,
+            words: &self.current_line_words,
+        };
+        let spectrum = self
+            .show_spectrum
+            .then_some(&self.spectrum_display);
         draw_overlay(
             gfx,
             theme::is_light(),
@@ -419,6 +552,9 @@ impl LayeredApp for LyricsApp {
             self.line_seed,
             self.hover_value,
             self.accent,
+            Some(karaoke),
+            spectrum,
+            self.playing,
         );
     }
 
@@ -455,6 +591,7 @@ impl LayeredApp for LyricsApp {
         let theme_changed = self.sync_theme();
         let line_changed = self.sync_line(env);
         let hover_changed = self.update_hover(env);
+        let spectrum_changed = self.advance_spectrum(TIMER_TICK_INTERVAL as f32 / 1000.0);
         // 显示配置变化后重新对齐固定显示器（内部只在 work/dpi 真变化时标记重建）。
         if let Some((x, y)) = self
             .shared
@@ -469,7 +606,8 @@ impl LayeredApp for LyricsApp {
                 env.request_animation();
             }
         }
-        if theme_changed || line_changed || hover_changed {
+        let playing_now = self.enabled && self.active && self.playing && !self.line_text.is_empty();
+        if theme_changed || line_changed || hover_changed || spectrum_changed || playing_now {
             env.request_animation();
         }
     }
@@ -555,6 +693,9 @@ fn draw_overlay(
     seed: u64,
     hover: f32,
     accent: Option<[u8; 3]>,
+    karaoke: Option<KaraokeState<'_>>,
+    spectrum: Option<&[f32; OVERLAY_SPECTRUM_BARS]>,
+    playing: bool,
 ) {
     if line_text.is_empty() || total_width <= 0.0 || slots.is_empty() {
         return;
@@ -568,7 +709,8 @@ fn draw_overlay(
         Some(color) => color.mix(Color::rgb(0xFFFFFF), 0.42),
         None => p.lyric,
     };
-    let pill_w = (total_width + PILL_PADDING_X * 2.0).clamp(MIN_PILL_W, MAX_PILL_W);
+    let reserve = overlay_spectrum_reserve(spectrum.is_some());
+    let pill_w = overlay_pill_width(total_width, reserve);
     let pill = Rect::new((CANVAS_W - pill_w) * 0.5, PILL_Y, pill_w, PILL_H);
     let pill_opacity = PILL_OPACITY + (PILL_HOVER_OPACITY - PILL_OPACITY) * hover;
     let text_alpha = 1.0 - 0.14 * hover;
@@ -593,9 +735,28 @@ fn draw_overlay(
         1.0,
     );
 
-    let text_x = (CANVAS_W - total_width) * 0.5;
+    // 歌词文本在左侧文本区居中；开启频谱时右侧预留紧凑频谱区。
+    let text_area_w = pill_w - PILL_PADDING_X * 2.0 - reserve;
+    let text_x = pill.x + PILL_PADDING_X + ((text_area_w - total_width) * 0.5).max(0.0);
     let text_y = PILL_Y + (PILL_H - 24.0) * 0.5;
     let progress = progress.clamp(0.0, 1.0);
+
+    if let Some(levels) = spectrum {
+        let spectrum_rect = Rect::new(
+            pill.right() - PILL_PADDING_X - OVERLAY_SPECTRUM_W,
+            PILL_Y + (PILL_H - OVERLAY_SPECTRUM_H) * 0.5,
+            OVERLAY_SPECTRUM_W,
+            OVERLAY_SPECTRUM_H,
+        );
+        draw_overlay_spectrum(
+            gfx,
+            spectrum_rect,
+            levels,
+            playing,
+            highlight_color,
+            text_alpha,
+        );
+    }
 
     if progress < 1.0 {
         // 扫描前端柔光（仅动画中可见，作为解密进度的高光提示）。
@@ -607,8 +768,10 @@ fn draw_overlay(
         if glow_factor > 0.01 {
             let front_index = ((front - fade_chars * 0.5).clamp(0.0, len - 0.001)) as usize;
             let slot = &slots[front_index.min(slots.len() - 1)];
-            let glow_x =
-                (text_x + slot.x + slot.width * 0.5).clamp(pill.x + 24.0, pill.right() - 24.0);
+            let glow_x = (text_x + slot.x + slot.width * 0.5).clamp(
+                pill.x + 24.0,
+                (pill.right() - reserve - 24.0).max(pill.x + 24.0),
+            );
             let glow_opacity = 0.16 * p.glow_scale * glow_factor * (1.0 - 0.3 * hover);
             if let Some(color) = accent_color {
                 gfx.glow_tinted(
@@ -645,7 +808,33 @@ fn draw_overlay(
         text_alpha,
         progress,
         seed,
+        karaoke,
     );
+}
+
+fn draw_overlay_spectrum(
+    gfx: &Gfx,
+    rect: Rect,
+    levels: &[f32; OVERLAY_SPECTRUM_BARS],
+    playing: bool,
+    color: Color,
+    alpha: f32,
+) {
+    let bars = OVERLAY_SPECTRUM_BARS;
+    let gap = 1.6f32;
+    let bar_w = ((rect.w - gap * (bars.saturating_sub(1)) as f32) / bars as f32).max(1.0);
+    for index in 0..bars {
+        let level = levels[index].clamp(0.0, 1.0);
+        let height = (bar_w + (rect.h - bar_w) * level).clamp(bar_w, rect.h);
+        let x = rect.x + index as f32 * (bar_w + gap);
+        let y = rect.bottom() - height;
+        let bar_alpha = (0.42 + 0.58 * level) * if playing { 1.0 } else { 0.68 } * alpha;
+        gfx.fill_round_rect(
+            Rect::new(x, y, bar_w, height),
+            bar_w * 0.5,
+            color.with_alpha(bar_alpha),
+        );
+    }
 }
 
 /// 离屏渲染歌词顶层胶囊预览（`lyrics` / `lyrics-light` / `lyrics-decrypt` / `lyrics-hover`）。
@@ -666,6 +855,14 @@ pub(crate) fn render_preview_png(path: &Path, scale: f32, mode: &str) -> Result<
         let fitted = fit_text_ellipsis(gfx, sample, LYRIC_FONT, MAX_TEXT_W);
         let (slots, total_width) = layout_slots(gfx, &fitted, LYRIC_FONT);
         let seed = line_seed(72_000, &fitted);
+        let karaoke = KaraokeState {
+            position_ms: 76_500,
+            line_start_ms: 72_000,
+            line_end_ms: 84_000,
+            words: &[],
+        };
+        let preview_levels: [f32; OVERLAY_SPECTRUM_BARS] =
+            [0.60, 0.88, 0.72, 0.52, 0.80, 0.64, 0.46, 0.32];
         draw_overlay(
             gfx,
             light,
@@ -676,6 +873,9 @@ pub(crate) fn render_preview_png(path: &Path, scale: f32, mode: &str) -> Result<
             seed,
             hover,
             None,
+            Some(karaoke),
+            Some(&preview_levels),
+            true,
         );
     })
 }
@@ -687,7 +887,8 @@ mod tests {
     #[test]
     fn controller_starts_hidden_and_shuts_down() {
         let height = Arc::new(AtomicU32::new(34.0f32.to_bits()));
-        let overlay = LyricsOverlay::start(height).expect("歌词顶层窗口应能启动");
+        let overlay = LyricsOverlay::start(height, AudioVisualizer::start())
+            .expect("歌词顶层窗口应能启动");
         overlay.set_enabled(false);
         overlay.refresh_theme();
         overlay.notify_geometry();

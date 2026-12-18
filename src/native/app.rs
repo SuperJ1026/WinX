@@ -26,7 +26,9 @@ use super::media;
 use super::settings_panel::SettingsPanelHost;
 use super::tray::{self, TrayIcon};
 use super::ui::{UiState, CANVAS_H as ISLAND_CANVAS_H, CANVAS_W as ISLAND_CANVAS_W};
-use crate::settings::{LyricsDisplayMode, MonitorChoice, LYRIC_OFFSET_MAX_MS, LYRIC_OFFSET_MIN_MS};
+use crate::settings::{
+    LyricsDisplayMode, MonitorChoice, ThemeChoice, LYRIC_OFFSET_MAX_MS, LYRIC_OFFSET_MIN_MS,
+};
 
 const CLASS_NAME: &str = "WinXIslandWindow";
 const WINDOW_TITLE: &str = "WinX 灵动岛";
@@ -48,7 +50,7 @@ const HOT_ZONE_DWELL_TICKS: u8 = 2;
 pub(super) const WM_APP_SHOW: u32 = WM_APP + 1;
 pub(super) const WM_APP_HIDE: u32 = WM_APP + 2;
 const WM_APP_SET_EXPANDED: u32 = WM_APP + 5;
-const WM_APP_THEME_REFRESH: u32 = WM_APP + 6;
+pub(super) const WM_APP_THEME_REFRESH: u32 = WM_APP + 6;
 pub(super) const WM_APP_LYRICS_MODE: u32 = WM_APP + 7;
 pub(super) const WM_APP_DISPLAY_SETTINGS: u32 = WM_APP + 8;
 pub(super) const WM_APP_LYRIC_OFFSET: u32 = WM_APP + 9;
@@ -69,6 +71,8 @@ pub struct NativeWindow {
     lyric_offset_ms: Arc<AtomicI32>,
     quick_douyin: Arc<AtomicBool>,
     show_audio_spectrum: Arc<AtomicBool>,
+    theme_mode: Arc<AtomicU8>,
+    auto_start: Arc<AtomicBool>,
     island_hwnd: Arc<AtomicIsize>,
     exit_requested: Arc<AtomicBool>,
     standalone: Arc<AtomicBool>,
@@ -90,6 +94,8 @@ impl NativeWindow {
         let lyric_offset_ms = Arc::new(AtomicI32::new(0));
         let quick_douyin = Arc::new(AtomicBool::new(false));
         let show_audio_spectrum = Arc::new(AtomicBool::new(true));
+        let theme_mode = Arc::new(AtomicU8::new(ThemeChoice::default().to_u8()));
+        let auto_start = Arc::new(AtomicBool::new(false));
         let island_hwnd = Arc::new(AtomicIsize::new(0));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let standalone = Arc::new(AtomicBool::new(false));
@@ -100,6 +106,8 @@ impl NativeWindow {
             Arc::clone(&lyric_offset_ms),
             Arc::clone(&quick_douyin),
             Arc::clone(&show_audio_spectrum),
+            Arc::clone(&theme_mode),
+            Arc::clone(&auto_start),
             Arc::clone(&island_hwnd),
             Arc::clone(&open),
             crate::settings::standalone_data_dir(),
@@ -117,6 +125,8 @@ impl NativeWindow {
             lyric_offset_ms,
             quick_douyin,
             show_audio_spectrum,
+            theme_mode,
+            auto_start,
             island_hwnd,
             exit_requested,
             standalone,
@@ -435,6 +445,45 @@ impl NativeWindow {
         changed
     }
 
+    /// 当前主题模式（跟随系统 / 浅色 / 深色）。
+    pub fn theme_mode(&self) -> ThemeChoice {
+        ThemeChoice::from_u8(self.theme_mode.load(Ordering::SeqCst))
+    }
+
+    /// 切换主题模式并立即刷新灵动岛、歌词层与设置面板。
+    pub fn set_theme_mode(&self, mode: ThemeChoice) -> bool {
+        let previous = self.theme_mode.swap(mode.to_u8(), Ordering::SeqCst);
+        let changed = previous != mode.to_u8();
+        crate::theme::set_theme_mode(mode.as_str());
+        let guard = self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(window) = guard.as_ref() {
+            window.post(WM_APP_THEME_REFRESH, 0, 0);
+        }
+        if changed {
+            self.settings_panel.refresh();
+        }
+        changed
+    }
+
+    /// 是否开启开机自动启动。
+    pub fn auto_start_enabled(&self) -> bool {
+        self.auto_start.load(Ordering::SeqCst)
+    }
+
+    /// 设置开机自启动（写入/移除当前用户 Run 注册表项）；返回是否发生变化。
+    pub fn set_auto_start(&self, enabled: bool) -> Result<bool, String> {
+        super::autostart::set_auto_start(enabled)?;
+        let previous = self.auto_start.swap(enabled, Ordering::SeqCst);
+        let changed = previous != enabled;
+        if changed {
+            self.settings_panel.refresh();
+        }
+        Ok(changed)
+    }
+
     /// 打开（或重新显示）原生独立设置面板。
     pub fn open_settings_panel(&self) -> Result<(), String> {
         self.settings_panel.show()
@@ -587,9 +636,11 @@ impl IslandApp {
         expanded_flag.store(false, Ordering::SeqCst);
         let last_monitor_choice = MonitorChoice::from_u8(monitor.load(Ordering::SeqCst));
         let island_height = Arc::new(AtomicU32::new(ui.window_size().1.to_bits()));
-        let lyrics_overlay = match LyricsOverlay::start(Arc::clone(&island_height)) {
+        let lyrics_overlay = match LyricsOverlay::start(Arc::clone(&island_height), media.audio_handle())
+        {
             Ok(overlay) => {
                 overlay.set_lyric_offset_ms(offset_ms);
+                overlay.set_show_audio_spectrum(show_audio_spectrum.load(Ordering::SeqCst));
                 Some(overlay)
             }
             Err(error) => {
@@ -713,6 +764,7 @@ impl IslandApp {
             }
             env.kill_timer(TIMER_POLL_ID);
             env.kill_timer(TIMER_MEDIA_ID);
+            self.update_audio_capture();
             env.request_animation();
         } else if self.open_flag.load(Ordering::SeqCst) {
             self.sync_theme();
@@ -724,6 +776,7 @@ impl IslandApp {
             }
             self.ui.restart_appear();
             self.was_lbutton_down = button_down(VK_LBUTTON.0);
+            self.update_audio_capture();
             env.request_animation();
             self.update_poll_timer(env);
             self.update_media_timer(env);
@@ -786,6 +839,16 @@ impl IslandApp {
         }
     }
 
+    /// 仅在灵动岛可见、频谱开启且正在播放时才运行 WASAPI 回环采集。
+    fn update_audio_capture(&self) {
+        let active = self.open_flag.load(Ordering::SeqCst)
+            && !self.auto_hidden
+            && !self.hiding
+            && self.ui.show_audio_spectrum()
+            && self.ui.is_media_playing();
+        self.media.set_audio_capture_active(active);
+    }
+
     /// 从 WASAPI 回环分析器读取实时频谱并交给界面；关闭频谱或未在播放时目标归零。
     fn poll_audio_spectrum(&mut self) {
         let bands = if self.ui.show_audio_spectrum() && self.ui.is_media_playing() {
@@ -794,12 +857,17 @@ impl IslandApp {
             [0.0; super::audio::SPECTRUM_BANDS]
         };
         self.ui.set_audio_spectrum(bands);
+        self.update_audio_capture();
     }
 
     /// 同步跨线程音频频谱显示开关；返回界面状态是否变化。
     fn sync_audio_spectrum(&mut self) -> bool {
         let enabled = self.show_audio_spectrum.load(Ordering::SeqCst);
+        if let Some(overlay) = &self.lyrics_overlay {
+            overlay.set_show_audio_spectrum(enabled);
+        }
         if !self.ui.set_show_audio_spectrum(enabled) {
+            self.update_audio_capture();
             return false;
         }
         if enabled {
@@ -807,6 +875,7 @@ impl IslandApp {
         } else {
             self.ui
                 .set_audio_spectrum([0.0; super::audio::SPECTRUM_BANDS]);
+            self.update_audio_capture();
         }
         true
     }
@@ -880,6 +949,7 @@ impl IslandApp {
         if let Some(overlay) = &self.lyrics_overlay {
             overlay.set_enabled(false);
         }
+        self.update_audio_capture();
         env.kill_timer(TIMER_POLL_ID);
         env.kill_timer(TIMER_MEDIA_ID);
         env.kill_timer(TIMER_CLOCK_ID);

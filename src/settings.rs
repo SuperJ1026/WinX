@@ -14,6 +14,8 @@ const MONITOR_KEY: &str = "monitor";
 const LYRIC_OFFSET_KEY: &str = "lyricOffsetMs";
 const QUICK_DOUYIN_KEY: &str = "quickDouyin";
 const AUDIO_SPECTRUM_KEY: &str = "audioSpectrum";
+const THEME_MODE_KEY: &str = "themeMode";
+const AUTO_START_KEY: &str = "autoStart";
 
 /// WinX 独立运行时的设置目录（`%APPDATA%\WinX`，不可用时回退到
 /// `%LOCALAPPDATA%\WinX` / 临时目录）。
@@ -87,10 +89,54 @@ impl LyricsDisplayMode {
     }
 }
 
+/// 主题模式：跟随系统 / 固定浅色 / 固定深色。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    /// 跟随 Windows 应用主题（`AppsUseLightTheme`）。
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" | "os" => Some(Self::System),
+            "light" | "day" => Some(Self::Light),
+            "dark" | "night" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
 /// 灵动岛停靠显示器选择。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MonitorChoice {
-    /// 跟随鼠标所在显示器（显示时确定，保持原有行为）。
+pub enum MonitorChoice {    /// 跟随鼠标所在显示器（显示时确定，保持原有行为）。
     #[default]
     Cursor,
     /// 主显示器。
@@ -163,6 +209,10 @@ pub struct WinxSettings {
     pub quick_douyin: bool,
     /// 显示真实音频频谱（默认开启）：展开媒体面板右侧与歌词胶囊内的跳动频谱；关闭后不显示。
     pub show_audio_spectrum: bool,
+    /// 主题模式（默认跟随系统）。
+    pub theme_mode: ThemeChoice,
+    /// 开机自动启动（默认关闭，写入当前用户 Run 启动项）。
+    pub auto_start: bool,
 }
 
 impl Default for WinxSettings {
@@ -174,6 +224,8 @@ impl Default for WinxSettings {
             lyric_offset_ms: 0,
             quick_douyin: false,
             show_audio_spectrum: true,
+            theme_mode: ThemeChoice::default(),
+            auto_start: false,
         }
     }
 }
@@ -207,6 +259,8 @@ impl WinxSettings {
             LYRIC_OFFSET_KEY: self.lyric_offset_ms,
             QUICK_DOUYIN_KEY: self.quick_douyin,
             AUDIO_SPECTRUM_KEY: self.show_audio_spectrum,
+            THEME_MODE_KEY: self.theme_mode.as_str(),
+            AUTO_START_KEY: self.auto_start,
         })
     }
 
@@ -241,6 +295,16 @@ impl WinxSettings {
         }
         if let Some(spectrum) = value.get(AUDIO_SPECTRUM_KEY).and_then(Value::as_bool) {
             settings.show_audio_spectrum = spectrum;
+        }
+        if let Some(mode) = value
+            .get(THEME_MODE_KEY)
+            .and_then(Value::as_str)
+            .and_then(ThemeChoice::parse)
+        {
+            settings.theme_mode = mode;
+        }
+        if let Some(auto_start) = value.get(AUTO_START_KEY).and_then(Value::as_bool) {
+            settings.auto_start = auto_start;
         }
         settings
     }
@@ -287,6 +351,20 @@ impl WinxSettings {
         }
         if let Some(value) = object.get(AUDIO_SPECTRUM_KEY) {
             self.show_audio_spectrum = parse_bool_value(AUDIO_SPECTRUM_KEY, value)?;
+        }
+        if let Some(value) = object.get(THEME_MODE_KEY) {
+            let Some(text) = value.as_str() else {
+                return Err("themeMode 必须是字符串（system / light / dark）".to_string());
+            };
+            let Some(mode) = ThemeChoice::parse(text) else {
+                return Err(format!(
+                    "未知的主题模式：{text}（可用 system / light / dark）"
+                ));
+            };
+            self.theme_mode = mode;
+        }
+        if let Some(value) = object.get(AUTO_START_KEY) {
+            self.auto_start = parse_bool_value(AUTO_START_KEY, value)?;
         }
         Ok(())
     }
@@ -399,12 +477,24 @@ mod tests {
         assert!(settings
             .apply_patch(&json!({ "audioSpectrum": "no" }))
             .is_err());
+        assert!(settings.theme_mode == ThemeChoice::System);
+        settings
+            .apply_patch(&json!({ "themeMode": "dark", "autoStart": true }))
+            .unwrap();
+        assert_eq!(settings.theme_mode, ThemeChoice::Dark);
+        assert!(settings.auto_start);
+        assert!(settings
+            .apply_patch(&json!({ "themeMode": "neon" }))
+            .is_err());
+        assert!(settings.apply_patch(&json!({ "autoStart": "yes" })).is_err());
         let json = settings.to_json();
         assert_eq!(json["hideOnFullscreen"], json!(false));
         assert_eq!(json["monitor"], json!("display2"));
         assert_eq!(json["lyricOffsetMs"], json!(LYRIC_OFFSET_MAX_MS));
         assert_eq!(json["quickDouyin"], json!(true));
         assert_eq!(json["audioSpectrum"], json!(false));
+        assert_eq!(json["themeMode"], json!("dark"));
+        assert_eq!(json["autoStart"], json!(true));
     }
 
     #[test]
@@ -424,6 +514,8 @@ mod tests {
             lyric_offset_ms: -350,
             quick_douyin: true,
             show_audio_spectrum: false,
+            theme_mode: ThemeChoice::Dark,
+            auto_start: true,
         };
         save(&dir, &settings).unwrap();
         assert_eq!(load(&dir), settings);

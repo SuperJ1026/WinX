@@ -25,7 +25,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use super::audio::SPECTRUM_BANDS;
 use super::icons::{draw_icon, Icon};
-use super::lyric_anim::{draw_decrypt_glyphs, layout_slots, line_seed, GlyphSlot, DECRYPT_SECS};
+use super::lyric_anim::{
+    draw_decrypt_glyphs, layout_slots, line_seed, GlyphSlot, KaraokeState, DECRYPT_SECS,
+};
+use super::lyrics::LyricWord;
 use super::media::{MediaCommand, MediaSnapshot};
 use crate::settings::LyricsDisplayMode;
 use crate::theme::Palette;
@@ -226,6 +229,9 @@ pub struct UiState {
     /// 当前歌词行原文与开始时间（用于检测换行和生成真随机种子）。
     lyric_line: String,
     lyric_line_start: u64,
+    /// 当前歌词行结束时间与逐字/逐词时间片段（用于卡拉 OK 高亮）。
+    lyric_line_end_ms: u64,
+    lyric_line_words: Vec<LyricWord>,
     lyric_seed: u64,
     /// 收起态（胶囊内）完整歌词文本/字形槽位/总宽度（超宽时在视口内滚动）。
     lyric_collapsed_text: String,
@@ -292,6 +298,8 @@ impl UiState {
             show_audio_spectrum: true,
             lyric_line: String::new(),
             lyric_line_start: 0,
+            lyric_line_end_ms: 0,
+            lyric_line_words: Vec::new(),
             lyric_seed: 0,
             lyric_collapsed_text: String::new(),
             lyric_collapsed_slots: Vec::new(),
@@ -596,6 +604,8 @@ impl UiState {
     fn clear_lyrics(&mut self) {
         self.lyric_line.clear();
         self.lyric_line_start = 0;
+        self.lyric_line_end_ms = 0;
+        self.lyric_line_words.clear();
         self.lyric_seed = 0;
         self.lyric_collapsed_text.clear();
         self.lyric_collapsed_slots.clear();
@@ -616,11 +626,18 @@ impl UiState {
                 .as_ref()
                 .and_then(|lyrics| lyrics.line_at(position_ms))
                 .filter(|line| !line.text.trim().is_empty())
-                .map(|line| (line.start_ms, line.text.clone()))
+                .map(|line| {
+                    (
+                        line.start_ms,
+                        line.end_ms,
+                        line.text.clone(),
+                        line.words.clone(),
+                    )
+                })
         } else {
             None
         };
-        let Some((start_ms, text)) = next else {
+        let Some((start_ms, end_ms, text, words)) = next else {
             let had_line = !self.lyric_line.is_empty() || !self.lyric_collapsed_text.is_empty();
             if had_line {
                 self.clear_lyrics();
@@ -630,6 +647,8 @@ impl UiState {
         if self.lyric_line != text || self.lyric_line_start != start_ms {
             self.lyric_line = text.clone();
             self.lyric_line_start = start_ms;
+            self.lyric_line_end_ms = end_ms;
+            self.lyric_line_words = words;
             self.lyric_seed = line_seed(start_ms, &text);
             self.lyric_anim_elapsed = 0.0;
             self.lyric_layout_pending = true;
@@ -637,6 +656,16 @@ impl UiState {
             true
         } else {
             false
+        }
+    }
+
+    /// 当前播放位置相对歌词时间轴（含用户校准偏移与试听片段起点）。
+    fn karaoke_state(&self) -> KaraokeState<'_> {
+        KaraokeState {
+            position_ms: self.lyric_lookup_position_ms(),
+            line_start_ms: self.lyric_line_start,
+            line_end_ms: self.lyric_line_end_ms,
+            words: &self.lyric_line_words,
         }
     }
 
@@ -1605,6 +1634,7 @@ impl UiState {
                     alpha,
                     progress,
                     self.lyric_seed,
+                    Some(self.karaoke_state()),
                 );
                 g.pop_clip();
             } else {
@@ -1621,6 +1651,7 @@ impl UiState {
                     alpha,
                     progress,
                     self.lyric_seed,
+                    Some(self.karaoke_state()),
                 );
             }
             if self.show_audio_spectrum {
@@ -1842,6 +1873,7 @@ impl UiState {
                     alpha,
                     progress,
                     self.lyric_seed,
+                    Some(self.karaoke_state()),
                 );
                 g.pop_clip();
             } else {
@@ -1858,6 +1890,7 @@ impl UiState {
                     alpha,
                     progress,
                     self.lyric_seed,
+                    Some(self.karaoke_state()),
                 );
             }
         } else {
@@ -2648,11 +2681,13 @@ mod tests {
                     start_ms: 0,
                     end_ms: 35_000,
                     text: "你比从前快乐".to_string(),
+                    words: Vec::new(),
                 },
                 crate::native::lyrics::LyricLine {
                     start_ms: 98_730,
                     end_ms: 102_960,
                     text: "叫我如何能够说的出口".to_string(),
+                    words: Vec::new(),
                 },
             ],
         });

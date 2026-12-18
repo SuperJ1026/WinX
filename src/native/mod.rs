@@ -6,12 +6,15 @@ mod app;
 mod app_icon;
 #[cfg(target_os = "windows")]
 mod audio;
+mod autostart;
 #[cfg(target_os = "windows")]
 mod display;
 #[cfg(target_os = "windows")]
 mod douyin_window;
 #[cfg(target_os = "windows")]
 mod icons;
+#[cfg(target_os = "windows")]
+mod instance;
 #[cfg(target_os = "windows")]
 mod kugou_position;
 #[cfg(target_os = "windows")]
@@ -51,6 +54,18 @@ pub use douyin_window::open_quick_douyin_window;
 pub use media::MediaCommand;
 #[cfg(target_os = "windows")]
 pub use toast::WinxToastController;
+
+/// 单实例保护：已有 WinX 实例运行时返回 `false`。
+pub fn acquire_single_instance() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        instance::acquire_single_instance()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
 
 #[cfg(target_os = "windows")]
 pub fn render_preview_png(path: &std::path::Path, mode: &str, scale: f32) -> Result<(), String> {

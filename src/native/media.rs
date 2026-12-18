@@ -136,6 +136,16 @@ impl MediaController {
         self.audio.snapshot()
     }
 
+    /// 与独立歌词胶囊共享的频谱分析句柄。
+    pub fn audio_handle(&self) -> Arc<AudioVisualizer> {
+        Arc::clone(&self.audio)
+    }
+
+    /// 开启/暂停 WASAPI 回环采集（灵动岛隐藏、暂停或关闭频谱时暂停以节省资源）。
+    pub fn set_audio_capture_active(&self, active: bool) {
+        self.audio.set_active(active);
+    }
+
     pub fn send(&self, command: MediaCommand) {
         let _ = self.commands.send(WorkerCommand::Media(command));
     }
@@ -1506,6 +1516,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: 90_000,
                 text: "test".to_string(),
+                words: Vec::new(),
             }],
         }));
         extras.apply(&mut snapshot, false, Instant::now());
@@ -1537,6 +1548,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: 10_000,
                 text: "第一句".to_string(),
+                words: Vec::new(),
             }],
         }));
         let t1 = t0 + Duration::from_secs(2);
@@ -1602,6 +1614,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: 10_000,
                 text: "第一句".to_string(),
+                words: Vec::new(),
             }],
         }));
         extras.lyrics_modified = Some(SystemTime::now() - Duration::from_secs(75));

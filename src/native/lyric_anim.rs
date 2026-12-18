@@ -5,8 +5,19 @@
 
 use winx_ui::gfx::{Color, Font, Gfx, Rect, TextAlign, VAlign};
 
+use super::lyrics::LyricWord;
+
 /// 解密动画总时长（秒）。
 pub(super) const DECRYPT_SECS: f64 = 0.65;
+
+/// 卡拉 OK 进度输入：当前播放位置、当前行时间范围与逐字/逐词时间片段。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KaraokeState<'a> {
+    pub position_ms: u64,
+    pub line_start_ms: u64,
+    pub line_end_ms: u64,
+    pub words: &'a [LyricWord],
+}
 
 const SCRAMBLE_GLYPHS: [&str; 18] = [
     "0", "1", "2", "5", "7", "8", "#", "%", "&", "@", "*", "+", "=", "?", "/", "\\", "<", ">",
@@ -68,11 +79,12 @@ pub(super) fn scramble_glyph(seed: u64, index: usize, progress: f32) -> &'static
     SCRAMBLE_GLYPHS[(value as usize) % SCRAMBLE_GLYPHS.len()]
 }
 
-/// 绘制一行带解密进度的歌词字形。
+/// 绘制一行带解密进度与卡拉 OK 高亮的歌词字形。
 ///
 /// `text_x`/`text_y` 为行首与行矩形顶部（DIP），`line_height` 为行高；
-/// `text_color`/`scramble_color` 传入不透明基色，透明度统一由 `alpha` 控制。
-/// 完全解锁的前缀整段一次绘制以保持字距稳定；扫描前端跨字交叉淡入。
+/// `text_color`/`highlight_color` 传入不透明基色，透明度统一由 `alpha` 控制。
+/// 解密动画期间按进度逐字解锁；解锁完成后若提供 `karaoke`，按逐字/逐词时间轴
+/// 用 `highlight_color` 从左向右平滑扫过已唱部分，LRC 无逐词时间时按行时间均匀扫描。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_decrypt_glyphs(
     gfx: &Gfx,
@@ -83,10 +95,11 @@ pub(super) fn draw_decrypt_glyphs(
     text_y: f32,
     line_height: f32,
     text_color: Color,
-    scramble_color: Color,
+    highlight_color: Color,
     alpha: f32,
     progress: f32,
     seed: u64,
+    karaoke: Option<KaraokeState<'_>>,
 ) {
     if line_text.is_empty() || slots.is_empty() || alpha <= 0.001 {
         return;
@@ -94,14 +107,35 @@ pub(super) fn draw_decrypt_glyphs(
     let progress = progress.clamp(0.0, 1.0);
     if progress >= 1.0 {
         let total_width = slots.last().map(|slot| slot.x + slot.width).unwrap_or(0.0);
+        let text_rect = Rect::new(text_x, text_y, total_width + 4.0, line_height);
         gfx.text(
             line_text,
             font,
-            Rect::new(text_x, text_y, total_width + 4.0, line_height),
+            text_rect,
             text_color.with_alpha(alpha),
             TextAlign::Left,
             VAlign::Center,
         );
+        if let Some(karaoke) = karaoke {
+            let sweep_x = karaoke_sweep_x(slots, karaoke);
+            if sweep_x > 0.35 {
+                gfx.push_clip(Rect::new(
+                    text_x,
+                    text_y,
+                    sweep_x.min(total_width + 4.0),
+                    line_height,
+                ));
+                gfx.text(
+                    line_text,
+                    font,
+                    text_rect,
+                    highlight_color.with_alpha(alpha),
+                    TextAlign::Left,
+                    VAlign::Center,
+                );
+                gfx.pop_clip();
+            }
+        }
         return;
     }
 
@@ -141,7 +175,7 @@ pub(super) fn draw_decrypt_glyphs(
                 scramble_glyph(seed, index, progress),
                 font,
                 Rect::new(text_x + slot.x, text_y, slot.width + 1.5, line_height),
-                scramble_color.with_alpha(0.78 * alpha),
+                highlight_color.with_alpha(0.78 * alpha),
                 TextAlign::Center,
                 VAlign::Center,
             );
@@ -152,7 +186,7 @@ pub(super) fn draw_decrypt_glyphs(
                     scramble_glyph(seed, index, progress),
                     font,
                     Rect::new(text_x + slot.x, text_y, slot.width + 1.5, line_height),
-                    scramble_color.with_alpha(0.78 * alpha * (1.0 - eased_local)),
+                    highlight_color.with_alpha(0.78 * alpha * (1.0 - eased_local)),
                     TextAlign::Center,
                     VAlign::Center,
                 );
@@ -171,6 +205,81 @@ pub(super) fn draw_decrypt_glyphs(
             }
         }
     }
+}
+
+/// 计算已唱部分的水平扫过位置（相对行首的像素宽度）。
+fn karaoke_sweep_x(slots: &[GlyphSlot], karaoke: KaraokeState<'_>) -> f32 {
+    if slots.is_empty() || karaoke.position_ms <= karaoke.line_start_ms {
+        return 0.0;
+    }
+    let total_width = slots
+        .last()
+        .map(|slot| slot.x + slot.width)
+        .unwrap_or(0.0);
+    if karaoke.line_end_ms > karaoke.line_start_ms
+        && karaoke.position_ms >= karaoke.line_end_ms
+    {
+        return total_width;
+    }
+    for (index, slot) in slots.iter().enumerate() {
+        let (start, end) = char_time_range(index, slots.len(), karaoke);
+        if karaoke.position_ms >= end {
+            continue;
+        }
+        if karaoke.position_ms <= start {
+            return slot.x;
+        }
+        let fraction = ((karaoke.position_ms - start) as f32
+            / (end.saturating_sub(start).max(1)) as f32)
+            .clamp(0.0, 1.0);
+        return slot.x + slot.width * fraction;
+    }
+    total_width
+}
+
+/// 字符索引对应的开始/结束时间（毫秒）。
+///
+/// 有逐字/逐词时间时按词内字符均分时间（KRC/QRC 多数逐字/逐词）；没有逐词数据
+/// （LRC）时按行时间在整行字符上均匀扫过；词间未覆盖的空格等字符按相邻词边界插值。
+fn char_time_range(index: usize, slot_count: usize, karaoke: KaraokeState<'_>) -> (u64, u64) {
+    if let Some(word) = karaoke
+        .words
+        .iter()
+        .find(|word| index >= word.char_start && index < word.char_end)
+    {
+        let word_chars = (word.char_end - word.char_start).max(1) as u64;
+        let offset = (index - word.char_start) as u64;
+        let duration = word.end_ms.saturating_sub(word.start_ms).max(1);
+        let start = word.start_ms + duration * offset / word_chars;
+        let end = word.start_ms + duration * (offset + 1) / word_chars;
+        return (start, end.max(start + 1));
+    }
+    if karaoke.words.is_empty() {
+        let total = slot_count.max(1) as u64;
+        let duration = karaoke
+            .line_end_ms
+            .saturating_sub(karaoke.line_start_ms)
+            .max(1);
+        let start = karaoke.line_start_ms + duration * index as u64 / total;
+        let end = karaoke.line_start_ms + duration * (index as u64 + 1) / total;
+        return (start, end.max(start + 1));
+    }
+    let previous_end = karaoke
+        .words
+        .iter()
+        .filter(|word| word.char_end <= index)
+        .map(|word| word.end_ms)
+        .max()
+        .unwrap_or(karaoke.line_start_ms);
+    let next_start = karaoke
+        .words
+        .iter()
+        .filter(|word| word.char_start > index)
+        .map(|word| word.start_ms)
+        .min()
+        .unwrap_or(karaoke.line_end_ms)
+        .max(previous_end + 1);
+    (previous_end, next_start)
 }
 
 #[cfg(test)]

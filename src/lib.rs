@@ -24,6 +24,10 @@ fn apply_settings_to_window(window: &native::NativeWindow, settings: settings::W
     window.set_lyric_offset_ms(settings.lyric_offset_ms);
     window.set_quick_douyin(settings.quick_douyin);
     window.set_show_audio_spectrum(settings.show_audio_spectrum);
+    window.set_theme_mode(settings.theme_mode);
+    if let Err(error) = window.set_auto_start(settings.auto_start) {
+        eprintln!("[winx] 同步开机自启动设置失败：{error}");
+    }
 }
 
 /// 启动 WinX 灵动岛与终端调试控制台（debug 构建使用）。
@@ -32,6 +36,9 @@ fn apply_settings_to_window(window: &native::NativeWindow, settings: settings::W
 /// Toast 演示数据。右键点击灵动岛打开独立设置面板；输入 `quit`（或管道输入结束）时
 /// 关闭所有窗口并退出。
 pub fn run_standalone() -> std::result::Result<(), String> {
+    if !native::acquire_single_instance() {
+        return Err("WinX 已在运行（单实例保护）".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         crate::console::run_console()
@@ -48,6 +55,9 @@ pub fn run_standalone() -> std::result::Result<(), String> {
 /// 首次运行或指定 `--settings` 时同时打开原生独立设置面板。右键灵动岛可随时重新打开设置面板，
 /// 面板的“退出 WinX”按钮结束本进程。
 pub fn run_standalone_gui(open_settings: bool) -> std::result::Result<(), String> {
+    if !native::acquire_single_instance() {
+        return Err("WinX 已在运行（单实例保护）".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
         crate::theme::refresh_system_theme();

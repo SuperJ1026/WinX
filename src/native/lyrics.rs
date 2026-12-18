@@ -15,8 +15,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::ZlibDecoder;
 
+/// 一行歌词内的逐字/逐词时间片段（绝对时间与行内字符范围）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricWord {
+    /// 该字/词开始时间（毫秒，绝对时间轴）。
+    pub start_ms: u64,
+    /// 该字/词结束时间（毫秒，绝对时间轴）。
+    pub end_ms: u64,
+    /// 在整行文本中的起始字符索引（按 Unicode 字符计）。
+    pub char_start: usize,
+    /// 结束字符索引（不含）。
+    pub char_end: usize,
+}
+
 /// 一行同步歌词。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LyricLine {
     /// 该行开始显示的时间（毫秒）。
     pub start_ms: u64,
@@ -24,6 +37,8 @@ pub struct LyricLine {
     pub end_ms: u64,
     /// 去掉逐字时间标签后的歌词文本。
     pub text: String,
+    /// 逐字/逐词时间片段（KRC/QRC 提供；LRC 等标准行歌词为空，由界面按行时间均匀扫描）。
+    pub words: Vec<LyricWord>,
 }
 
 /// 一首歌的同步歌词文档。
@@ -103,12 +118,12 @@ pub fn decode_krc_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// 解析解密后的 KRC 文本。
 ///
 /// 支持段落元数据（`[ti:]`、`[ar:]`、`[total:毫秒]` 等）与形如
-/// `[start_ms,duration_ms]<word_offset,word_duration,0>歌词` 的行；逐字标签会被剥离，
-/// 仅保留整行文本与行时间。`[total:0]` 或缺失时用最后一行的结束时间推算总时长。
+/// `[start_ms,duration_ms]<word_offset,word_duration,0>歌词` 的行；逐字标签会被转换为
+/// [`LyricWord`] 时间片段并保留整行文本与行时间。`[total:0]` 或缺失时用最后一行的结束时间推算总时长。
 pub fn parse_krc_text(text: &str) -> Option<Lyrics> {
     let text = text.trim_start_matches('\u{feff}');
     let mut meta_total: Option<u64> = None;
-    let mut timed: Vec<(u64, u64, String)> = Vec::new();
+    let mut timed: Vec<(u64, u64, String, Vec<LyricWord>)> = Vec::new();
 
     for line in text.lines() {
         let line = line.trim_end_matches('\r').trim_start();
@@ -136,11 +151,11 @@ pub fn parse_krc_text(text: &str) -> Option<Lyrics> {
         ) else {
             continue;
         };
-        let lyric = strip_krc_word_timestamps(&line[close + 1..]);
+        let (lyric, words) = parse_word_tagged_line(&line[close + 1..], start_ms, '<', '>');
         if lyric.is_empty() {
             continue;
         }
-        timed.push((start_ms, start_ms.saturating_add(duration_ms), lyric));
+        timed.push((start_ms, start_ms.saturating_add(duration_ms), lyric, words));
     }
 
     if timed.is_empty() {
@@ -149,10 +164,11 @@ pub fn parse_krc_text(text: &str) -> Option<Lyrics> {
     timed.sort_by_key(|entry| entry.0);
     let lines: Vec<LyricLine> = timed
         .into_iter()
-        .map(|(start_ms, end_ms, text)| LyricLine {
+        .map(|(start_ms, end_ms, text, words)| LyricLine {
             start_ms,
             end_ms,
             text,
+            words,
         })
         .collect();
     let inferred_total = lines.last().map(|line| line.end_ms).filter(|ms| *ms > 0);
@@ -162,22 +178,113 @@ pub fn parse_krc_text(text: &str) -> Option<Lyrics> {
     })
 }
 
-/// 去掉 KRC 的逐字标签 `<offset,duration,0>`，保留正文并修剪两端空白。
-fn strip_krc_word_timestamps(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut chars = text.chars();
+/// 解析带逐字时间标签的一行歌词（KRC `<offset,duration[,extra]>` 或 QRC `(start,duration)`）。
+///
+/// 标签内偏移相对本行开始时间；返回去掉标签后的文本与对应 [`LyricWord`] 列表。
+/// 非数字/非时间标签（例如正文中的普通括号）会按原样保留。
+pub(crate) fn parse_word_tagged_line(
+    raw: &str,
+    line_start_ms: u64,
+    open: char,
+    close: char,
+) -> (String, Vec<LyricWord>) {
+    let mut output = String::with_capacity(raw.len());
+    let mut words: Vec<LyricWord> = Vec::new();
+    let mut chars = raw.chars().peekable();
+    let mut char_count = 0usize;
+    let mut pending: Option<(u64, u64)> = None;
+    let mut active: Option<LyricWord> = None;
+
+    let finalize = |active: &mut Option<LyricWord>,
+                    words: &mut Vec<LyricWord>,
+                    char_end: usize| {
+        if let Some(mut word) = active.take() {
+            word.char_end = char_end;
+            if word.char_end > word.char_start {
+                words.push(word);
+            }
+        }
+    };
+
     while let Some(ch) = chars.next() {
-        if ch == '<' {
-            for inner in chars.by_ref() {
-                if inner == '>' {
+        if ch == open {
+            let mut inner = String::new();
+            let mut closed = false;
+            while let Some(inner_ch) = chars.next() {
+                if inner_ch == close {
+                    closed = true;
                     break;
                 }
+                inner.push(inner_ch);
             }
-        } else {
-            output.push(ch);
+            if closed {
+                if let Some((offset, duration)) = parse_word_tag(&inner) {
+                    finalize(&mut active, &mut words, char_count);
+                    let start = line_start_ms.saturating_add(offset);
+                    pending = Some((start, start.saturating_add(duration).max(start + 1)));
+                    continue;
+                }
+            }
+            // 非法或未闭合的标签按普通文本保留。
+            for literal_ch in std::iter::once(open).chain(inner.chars()).chain(closed.then_some(close)) {
+                output.push(literal_ch);
+                char_count += 1;
+                if let Some((start_ms, end_ms)) = pending {
+                    match active.as_mut() {
+                        Some(word) => word.char_end = char_count,
+                        None => {
+                            active = Some(LyricWord {
+                                start_ms,
+                                end_ms,
+                                char_start: char_count - 1,
+                                char_end: char_count,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        output.push(ch);
+        char_count += 1;
+        if let Some((start_ms, end_ms)) = pending {
+            match active.as_mut() {
+                Some(word) => word.char_end = char_count,
+                None => {
+                    active = Some(LyricWord {
+                        start_ms,
+                        end_ms,
+                        char_start: char_count - 1,
+                        char_end: char_count,
+                    });
+                }
+            }
         }
     }
-    output.trim().to_string()
+    finalize(&mut active, &mut words, char_count);
+
+    let trimmed = output.trim();
+    let leading_chars = output.chars().take_while(|ch| ch.is_whitespace()).count();
+    let trimmed_chars = trimmed.chars().count();
+    for word in &mut words {
+        word.char_start = word.char_start.saturating_sub(leading_chars).min(trimmed_chars);
+        word.char_end = word.char_end.saturating_sub(leading_chars).min(trimmed_chars);
+    }
+    words.retain(|word| word.char_start < word.char_end);
+    (trimmed.to_string(), words)
+}
+
+fn parse_word_tag(inner: &str) -> Option<(u64, u64)> {
+    let mut parts = inner.split(',');
+    let offset = parts.next()?.trim().parse::<u64>().ok()?;
+    let duration = parts.next()?.trim().parse::<u64>().ok()?;
+    if let Some(rest) = parts.next() {
+        let rest = rest.trim();
+        if !rest.is_empty() && rest.parse::<u64>().is_err() {
+            return None;
+        }
+    }
+    Some((offset, duration))
 }
 
 /// 解析标准 LRC 文本。
@@ -258,6 +365,7 @@ pub fn parse_lrc_text(text: &str) -> Option<Lyrics> {
             start_ms,
             end_ms,
             text: raw[index].1.clone(),
+            words: Vec::new(),
         });
     }
     let inferred_total = lines.last().map(|line| line.end_ms).filter(|ms| *ms > 0);
@@ -629,6 +737,7 @@ pub fn mock_lyrics(total_ms: u64) -> Lyrics {
                 start_ms,
                 end_ms,
                 text: SAMPLES[index % SAMPLES.len()].to_string(),
+                words: Vec::new(),
             });
             index += 1;
         }

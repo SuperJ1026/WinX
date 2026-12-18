@@ -13,7 +13,7 @@ use std::io::Read;
 
 use flate2::read::ZlibDecoder;
 
-use super::lyrics::{LyricLine, Lyrics};
+use super::lyrics::{LyricLine, LyricWord, Lyrics};
 
 /// 本地 QRC 文件 QMC1 异或表（参考 `jixunmoe/qmc-decode`）。
 const QMC1_KEY: [u8; 128] = [
@@ -477,40 +477,7 @@ fn decode_xml_entities(text: &str) -> String {
     output
 }
 
-/// 去掉 QRC 行内的逐字时间戳 `(start,duration)`，保留歌词正文与空格。
-fn strip_word_timestamps(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut output = String::with_capacity(line.len());
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] == '(' {
-            let mut cursor = index + 1;
-            let start_digits = cursor;
-            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
-                cursor += 1;
-            }
-            if cursor > start_digits && cursor < chars.len() && chars[cursor] == ',' {
-                let mut end_cursor = cursor + 1;
-                let duration_digits = end_cursor;
-                while end_cursor < chars.len() && chars[end_cursor].is_ascii_digit() {
-                    end_cursor += 1;
-                }
-                if end_cursor > duration_digits
-                    && end_cursor < chars.len()
-                    && chars[end_cursor] == ')'
-                {
-                    index = end_cursor + 1;
-                    continue;
-                }
-            }
-        }
-        output.push(chars[index]);
-        index += 1;
-    }
-    output.trim().to_string()
-}
-
-/// 解析解密后的 QRC XML 为标准 [`Lyrics`] 行时间轴。
+/// 解析解密后的 QRC XML 为标准 [`Lyrics`] 行时间轴（保留逐字时间片段用于卡拉 OK 高亮）。
 pub(crate) fn parse_qrc_xml(xml: &str) -> Option<Lyrics> {
     let start_marker = "LyricContent=\"";
     let start = xml.find(start_marker)? + start_marker.len();
@@ -527,7 +494,7 @@ pub(crate) fn parse_qrc_xml(xml: &str) -> Option<Lyrics> {
         .map(|seconds| seconds.saturating_mul(1000))
         .filter(|ms| *ms > 0);
 
-    let mut timed: Vec<(u64, u64, String)> = Vec::new();
+    let mut timed: Vec<(u64, u64, String, Vec<LyricWord>)> = Vec::new();
     for raw_line in content.lines() {
         let line = raw_line.trim_start_matches('\u{feff}').trim_start();
         let Some(rest) = line.strip_prefix('[') else {
@@ -546,11 +513,16 @@ pub(crate) fn parse_qrc_xml(xml: &str) -> Option<Lyrics> {
         ) else {
             continue;
         };
-        let text = strip_word_timestamps(&rest[close + 1..]);
+        let (text, words) = super::lyrics::parse_word_tagged_line(
+            &rest[close + 1..],
+            start_ms,
+            '(',
+            ')',
+        );
         if text.is_empty() {
             continue;
         }
-        timed.push((start_ms, duration_ms, text));
+        timed.push((start_ms, duration_ms, text, words));
     }
     if timed.is_empty() {
         return None;
@@ -558,10 +530,11 @@ pub(crate) fn parse_qrc_xml(xml: &str) -> Option<Lyrics> {
     timed.sort_by_key(|entry| entry.0);
     let mut lines: Vec<LyricLine> = timed
         .into_iter()
-        .map(|(start_ms, duration_ms, text)| LyricLine {
+        .map(|(start_ms, duration_ms, text, words)| LyricLine {
             start_ms,
             end_ms: start_ms.saturating_add(duration_ms),
             text,
+            words,
         })
         .collect();
     let total = total_ms.or_else(|| lines.last().map(|line| line.end_ms));

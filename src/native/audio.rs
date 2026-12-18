@@ -65,6 +65,8 @@ const BLACKMAN_HARRIS_COHERENT_GAIN: f32 = 0.35875;
 struct SpectrumShared {
     bands: [AtomicU32; SPECTRUM_BANDS],
     stop: AtomicBool,
+    /// 是否需要采集（灵动岛不可见 / 暂停 / 关闭频谱时置 false，暂停 WASAPI 回环会话省电）。
+    active: AtomicBool,
 }
 
 impl SpectrumShared {
@@ -72,6 +74,7 @@ impl SpectrumShared {
         Self {
             bands: std::array::from_fn(|_| AtomicU32::new(0)),
             stop: AtomicBool::new(false),
+            active: AtomicBool::new(false),
         }
     }
 
@@ -114,6 +117,16 @@ impl AudioVisualizer {
     pub fn snapshot(&self) -> [f32; SPECTRUM_BANDS] {
         self.shared.snapshot()
     }
+
+    /// 开启/暂停采集线程：关闭时释放 WASAPI 回环会话并发布全 0，重新开启后自动恢复。
+    pub fn set_active(&self, active: bool) {
+        let was_active = self.shared.active.swap(active, Ordering::Relaxed);
+        if !active {
+            self.shared.publish([0.0; SPECTRUM_BANDS]);
+        } else if !was_active {
+            // 唤醒处于空闲休眠的采集线程（轮询间隔 33ms，无需额外同步原语）。
+        }
+    }
 }
 
 impl Drop for AudioVisualizer {
@@ -153,10 +166,17 @@ fn capture_thread(shared: &SpectrumShared) {
     let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().is_ok() };
     let mut logged_failure = false;
     while !shared.stop.load(Ordering::Relaxed) {
+        if !shared.active.load(Ordering::Relaxed) {
+            shared.publish([0.0; SPECTRUM_BANDS]);
+            sleep_interruptible(ANALYSIS_INTERVAL, &shared.stop);
+            continue;
+        }
         match capture_session(shared) {
             Ok(()) => {
-                // 设备切换或主动停止：短暂等待后重建会话。
-                sleep_interruptible(RETRY_DELAY, &shared.stop);
+                // 设备切换：短暂等待后重建会话；若因暂停/隐藏而退出，直接进入空闲循环。
+                if shared.active.load(Ordering::Relaxed) {
+                    sleep_interruptible(RETRY_DELAY, &shared.stop);
+                }
             }
             Err(error) => {
                 if !logged_failure {
@@ -308,7 +328,7 @@ unsafe fn capture_loop(
     let mut last_audio = Instant::now();
     let mut last_device_check = Instant::now();
 
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.stop.load(Ordering::Relaxed) && shared.active.load(Ordering::Relaxed) {
         let mut packet_size = unsafe { capture.GetNextPacketSize() }
             .map_err(|error| format!("读取回环数据包失败：{error}"))?;
         let mut got_packet = false;

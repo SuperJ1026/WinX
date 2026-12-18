@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::native::{MediaCommand, NativeWindow, WinxToastController};
-use crate::settings::{LyricsDisplayMode, MonitorChoice};
+use crate::settings::{LyricsDisplayMode, MonitorChoice, ThemeChoice};
 use crate::toast_api::{
     WinxToastAction, WinxToastAnchor, WinxToastEvent, WinxToastItem, WinxToastKind,
 };
@@ -64,6 +64,7 @@ enum Command {
     LyricOffset(Option<String>),
     QuickDouyin(Option<String>),
     AudioSpectrum(Option<String>),
+    AutoStart(Option<String>),
     Settings,
     Media(MediaAction),
     Play,
@@ -205,6 +206,7 @@ fn print_help() {
     println!(
         "    spectrum [on|off|toggle]        显示/开关歌词胶囊与媒体面板的真实音频频谱（默认开启）"
     );
+    println!("    startup [on|off|toggle]         开机自动启动（写入当前用户 Run 启动项）");
     println!("    douyin [on|off|toggle|open]     快捷刷抖音开关（默认关闭）或打开应用内抖音窗口");
     println!("  显示");
     println!("    fullscreen [on|off|toggle]      全屏应用/游戏时自动隐藏避让");
@@ -297,6 +299,11 @@ fn parse_command(line: &str) -> Result<Option<Command>, String> {
                 Some(rest.to_ascii_lowercase())
             })
         }
+        "startup" | "autostart" | "auto-start" => Command::AutoStart(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_ascii_lowercase())
+        }),
         "settings" | "setting" | "panel" => Command::Settings,
         "media" => {
             let action = match rest.to_ascii_lowercase().as_str() {
@@ -724,6 +731,8 @@ impl ConsoleState {
             lyric_offset_ms: self.window.lyric_offset_ms(),
             quick_douyin: self.window.quick_douyin_enabled(),
             show_audio_spectrum: self.window.show_audio_spectrum_enabled(),
+            theme_mode: self.window.theme_mode(),
+            auto_start: self.window.auto_start_enabled(),
         };
         if let Err(error) = crate::settings::save(&self.data_dir, &settings) {
             println!("保存设置失败：{error}");
@@ -745,14 +754,23 @@ impl ConsoleState {
         };
         println!("灵动岛：{island}");
         println!(
-            "主题：{}（resolved={}，mode={}）",
+            "主题：{}（resolved={}，mode={}，设置={}）",
             theme_label(),
             if crate::theme::is_light() {
                 "light"
             } else {
                 "dark"
             },
-            crate::theme::theme_mode()
+            crate::theme::theme_mode(),
+            self.window.theme_mode().as_str()
+        );
+        println!(
+            "开机自启动：{}（autoStart）",
+            if self.window.auto_start_enabled() {
+                "开启"
+            } else {
+                "关闭"
+            }
         );
         println!("媒体源：{media_source}");
         println!(
@@ -869,6 +887,7 @@ impl ConsoleState {
             Command::LyricOffset(arg) => self.apply_lyric_offset(arg),
             Command::QuickDouyin(arg) => self.apply_quick_douyin(arg),
             Command::AudioSpectrum(arg) => self.apply_audio_spectrum(arg),
+            Command::AutoStart(arg) => self.apply_auto_start(arg),
             Command::Settings => match self.window.open_settings_panel() {
                 Ok(()) => println!("已打开 WinX 独立设置面板"),
                 Err(error) => println!("打开设置面板失败：{error}"),
@@ -948,32 +967,32 @@ impl ConsoleState {
             return;
         };
         let normalized = arg.trim().to_ascii_lowercase();
-        let accepted = if normalized == "toggle" {
-            let next = if crate::theme::is_light() {
-                "dark"
+        let mode = if normalized == "toggle" {
+            if crate::theme::is_light() {
+                ThemeChoice::Dark
             } else {
-                "light"
-            };
-            crate::theme::set_theme_mode(next)
-        } else {
-            crate::theme::set_theme_mode(&normalized)
-        };
-        if accepted {
-            self.last_theme_version = crate::theme::theme_version();
-            self.window.refresh_theme();
-            println!(
-                "主题已切换为{}（resolved={}，mode={}）",
-                theme_label(),
-                if crate::theme::is_light() {
-                    "light"
-                } else {
-                    "dark"
-                },
-                crate::theme::theme_mode()
-            );
+                ThemeChoice::Light
+            }
+        } else if let Some(mode) = ThemeChoice::parse(&normalized) {
+            mode
         } else {
             println!("未知主题：{arg}（可用 light / dark / system / toggle）");
-        }
+            return;
+        };
+        self.window.set_theme_mode(mode);
+        self.last_theme_version = crate::theme::theme_version();
+        self.window.refresh_theme();
+        self.persist_settings();
+        println!(
+            "主题已切换为{}（resolved={}，mode={}）",
+            theme_label(),
+            if crate::theme::is_light() {
+                "light"
+            } else {
+                "dark"
+            },
+            crate::theme::theme_mode()
+        );
     }
 
     fn apply_lyrics(&mut self, arg: Option<String>) {
@@ -1047,6 +1066,37 @@ impl ConsoleState {
                 println!("快捷刷抖音已关闭");
             }
             _ => println!("用法：douyin [on|off|toggle|open]"),
+        }
+    }
+
+    fn apply_auto_start(&mut self, arg: Option<String>) {
+        let Some(arg) = arg else {
+            println!(
+                "当前开机自启动：{}（输入 startup on|off|toggle 操作）",
+                if self.window.auto_start_enabled() {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            );
+            return;
+        };
+        let current = self.window.auto_start_enabled();
+        let next = match arg.trim().to_ascii_lowercase().as_str() {
+            "toggle" => !current,
+            "on" | "true" | "1" | "enable" | "yes" => true,
+            "off" | "false" | "0" | "disable" | "no" => false,
+            other => {
+                println!("未知参数：{other}（可用 on / off / toggle）");
+                return;
+            }
+        };
+        match self.window.set_auto_start(next) {
+            Ok(_) => {
+                self.persist_settings();
+                println!("开机自启动已{}", if next { "开启" } else { "关闭" });
+            }
+            Err(error) => println!("设置开机自启动失败：{error}"),
         }
     }
 
@@ -1567,6 +1617,14 @@ mod tests {
         assert_eq!(
             parse_command("spectrum").unwrap(),
             Some(Command::AudioSpectrum(None))
+        );
+        assert_eq!(
+            parse_command("startup on").unwrap(),
+            Some(Command::AutoStart(Some("on".to_string())))
+        );
+        assert_eq!(
+            parse_command("autostart").unwrap(),
+            Some(Command::AutoStart(None))
         );
         assert_eq!(parse_command("settings").unwrap(), Some(Command::Settings));
         assert_eq!(parse_command("panel").unwrap(), Some(Command::Settings));
