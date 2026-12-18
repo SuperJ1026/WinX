@@ -37,6 +37,9 @@ const QUEUE_TIMEOUT_MS: u64 = 15_000;
 const LEAVE_MS: u64 = 185;
 const ACTION_H: f32 = 26.0;
 const PROGRESS_INSET: f32 = 14.0;
+/// 显式进度更新的指数平滑速率（约 60ms 时间常数），帧率无关。
+const PROGRESS_SMOOTH_RATE: f32 = 16.0;
+const PROGRESS_EPSILON: f32 = 0.0008;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToastHit {
@@ -118,13 +121,17 @@ struct ToastEntry {
     needs_y_init: bool,
     remaining_ms: Option<f64>,
     timer_active: bool,
+    /// 实际绘制的显式进度，平滑追随 `item.progress`，避免宿主更新跳变。
+    progress_shown: f32,
 }
 
 impl ToastEntry {
     fn new(item: WinxToastItem) -> Self {
+        let progress_shown = item.progress.unwrap_or(0.0).clamp(0.0, 1.0);
         Self {
             item,
             full_h: 44.0,
+            progress_shown,
             title_h: 18.0,
             desc_h: 0.0,
             action_w: 0.0,
@@ -165,6 +172,13 @@ impl ToastEntry {
                 CLOSE_SIZE,
             )
         })
+    }
+
+    fn progress_animating(&self) -> bool {
+        self.item
+            .progress
+            .map(|target| (target.clamp(0.0, 1.0) - self.progress_shown).abs() > PROGRESS_EPSILON)
+            .unwrap_or(false)
     }
 
     fn action_rect_local(&self) -> Option<Rect> {
@@ -231,20 +245,27 @@ impl ToastUi {
         crate::theme::palette(self.light)
     }
 
-    /// 是否需要在 vsync 帧循环里连续驱动（loading 流光或退场动画）。
-    /// 倒计时进度条只需要 50ms 定时器触发单帧重绘，不常驻 60fps。
+    /// 是否需要在 vsync 帧循环里连续驱动。
+    ///
+    /// 倒计时进度条与 loading 流光都按 vsync 连续推进，避免 50ms 定时器造成 20fps 跳步；
+    /// 显式进度更新在平滑追值期间同样保持连续帧；悬停暂停倒计时/流光后若无其它动画即可进入静止。
     pub fn wants_continuous_frames(&self) -> bool {
         if !self.leaving.is_empty() {
             return true;
         }
-        if self.paused {
-            return false;
-        }
         let visible_count = self.active.len().min(MAX_VISIBLE);
         self.active.iter().take(visible_count).any(|entry| {
-            entry.visible
-                && entry.item.kind == WinxToastKind::Loading
-                && entry.item.progress.is_none()
+            if !entry.visible {
+                return false;
+            }
+            if entry.progress_animating() {
+                return true;
+            }
+            if self.paused {
+                return false;
+            }
+            (entry.timer_active && entry.remaining_ms.is_some())
+                || (entry.item.kind == WinxToastKind::Loading && entry.item.progress.is_none())
         })
     }
 
@@ -281,6 +302,14 @@ impl ToastUi {
         self.title_line_h = g.measure_text("测", Font::Title, 1000.0).height.max(14.0);
         self.desc_line_h = g.measure_text("测", Font::Body, 1000.0).height.max(14.0);
         self.metrics_ready = true;
+    }
+
+    fn layout_changed(old: &WinxToastItem, new: &WinxToastItem) -> bool {
+        old.title != new.title
+            || old.description != new.description
+            || old.dismissible != new.dismissible
+            || old.action.as_ref().map(|action| action.label.as_str())
+                != new.action.as_ref().map(|action| action.label.as_str())
     }
 
     fn measure_entry(entry: &mut ToastEntry, g: &Gfx, title_line_h: f32, desc_line_h: f32) {
@@ -371,6 +400,7 @@ impl ToastUi {
                     entry.needs_y_init = true;
                     entry.remaining_ms = entry.item.duration_ms.map(|d| d as f64);
                     entry.timer_active = entry.remaining_ms.is_some();
+                    entry.progress_shown = entry.item.progress.unwrap_or(0.0).clamp(0.0, 1.0);
                 }
             } else {
                 entry.visible = false;
@@ -407,11 +437,26 @@ impl ToastUi {
         for item in items {
             if let Some(mut entry) = existing.remove(&item.id) {
                 if entry.item.version != item.version || entry.item != item || !entry.measured {
+                    let needs_measure = !entry.measured || Self::layout_changed(&entry.item, &item);
+                    let was_visible = entry.visible;
                     entry.item = item;
-                    Self::measure_entry(&mut entry, g, self.title_line_h, self.desc_line_h);
+                    if needs_measure {
+                        Self::measure_entry(&mut entry, g, self.title_line_h, self.desc_line_h);
+                    }
                     if entry.visible {
                         entry.remaining_ms = entry.item.duration_ms.map(|d| d as f64);
                         entry.timer_active = entry.remaining_ms.is_some();
+                    }
+                    match entry.item.progress {
+                        Some(target) if was_visible => {
+                            // 可见时显式进度从当前绘制值平滑追随目标，不在更新瞬间跳变。
+                            let target = target.clamp(0.0, 1.0);
+                            if (target - entry.progress_shown).abs() <= PROGRESS_EPSILON {
+                                entry.progress_shown = target;
+                            }
+                        }
+                        Some(target) => entry.progress_shown = target.clamp(0.0, 1.0),
+                        None => entry.progress_shown = 0.0,
                     }
                 }
                 next_active.push(entry);
@@ -498,6 +543,21 @@ impl ToastUi {
                 460.0,
                 36.0,
             );
+            if let Some(target) = entry.item.progress {
+                let target = target.clamp(0.0, 1.0);
+                let diff = target - entry.progress_shown;
+                if diff.abs() > PROGRESS_EPSILON {
+                    let blend = 1.0 - (-dt * PROGRESS_SMOOTH_RATE).exp();
+                    entry.progress_shown += diff * blend;
+                    if (target - entry.progress_shown).abs() <= PROGRESS_EPSILON {
+                        entry.progress_shown = target;
+                    } else {
+                        active = true;
+                    }
+                } else if entry.progress_shown != target {
+                    entry.progress_shown = target;
+                }
+            }
         }
 
         let queue_hovered = hover == Some(ToastHit::Queue);
@@ -933,9 +993,9 @@ impl ToastUi {
             2.4,
         );
         match entry.item.progress {
-            Some(progress) => {
+            Some(_) => {
                 g.fill_round_rect(track, 1.2, p.overlay(0.08).with_alpha(alpha));
-                let ratio = progress.clamp(0.0, 1.0);
+                let ratio = entry.progress_shown.clamp(0.0, 1.0);
                 if ratio > 0.002 {
                     let fill = Rect::new(track.x, track.y, (track.w * ratio).max(2.0), track.h);
                     g.fill_round_rect(fill, 1.2, kind_color.with_alpha(0.95 * alpha));
@@ -1221,17 +1281,22 @@ mod tests {
         assert!(redraw, "倒计时进度条需要触发单帧重绘");
         assert!(events.is_empty());
         assert!(
-            !ui.wants_continuous_frames(),
-            "普通倒计时不需要常驻 60fps 帧循环"
+            ui.wants_continuous_frames(),
+            "倒计时进度条应保持 vsync 连续帧平滑推进"
         );
 
         assert!(ui.set_hover(Some(ToastHit::Card("a".to_string()))));
         assert!(ui.pointer_over());
+        assert!(
+            !ui.wants_continuous_frames(),
+            "悬停暂停后停止连续帧，避免静止界面常驻重绘"
+        );
         let (_, events) = ui.tick(2000.0, 3000);
         assert!(events.is_empty());
 
         assert!(ui.set_hover(None));
         assert!(!ui.pointer_over());
+        assert!(ui.wants_continuous_frames());
         let (redraw, events) = ui.tick(700.0, 3700);
         assert!(redraw);
         assert_eq!(
@@ -1242,6 +1307,47 @@ mod tests {
         );
         assert!(ui.active.is_empty());
         assert!(ui.has_entries());
+        assert!(ui.wants_continuous_frames(), "退场动画期间保持连续帧");
+    }
+
+    #[test]
+    fn explicit_progress_glides_between_updates() {
+        let gfx = test_gfx();
+        let mut ui = ToastUi::new();
+        let mut item = sample("load", WinxToastKind::Loading, None);
+        item.progress = Some(0.2);
+        ui.sync_items(
+            vec![item.clone()],
+            WinxToastAnchor::BottomRight,
+            CANVAS_H,
+            &gfx,
+        );
+        for _ in 0..120 {
+            if !ui.step(0.016) {
+                break;
+            }
+        }
+        assert!((ui.active[0].progress_shown - 0.2).abs() < 0.0005);
+        assert!(!ui.wants_continuous_frames());
+
+        item.progress = Some(0.8);
+        ui.sync_items(vec![item], WinxToastAnchor::BottomRight, CANVAS_H, &gfx);
+        assert!(
+            (ui.active[0].progress_shown - 0.2).abs() < 0.001,
+            "进度更新不应在下一帧前直接跳变"
+        );
+        assert!(ui.wants_continuous_frames());
+        let mut frames = 0;
+        while ui.active[0].progress_animating() && frames < 240 {
+            let previous = ui.active[0].progress_shown;
+            ui.step(0.016);
+            frames += 1;
+            assert!(ui.active[0].progress_shown >= previous);
+            assert!(ui.active[0].progress_shown <= 0.8 + 0.0001);
+        }
+        assert!(frames > 0 && frames < 240, "进度平滑应在有限帧内收敛");
+        assert!((ui.active[0].progress_shown - 0.8).abs() < 0.001);
+        assert!(!ui.wants_continuous_frames());
     }
 
     #[test]
