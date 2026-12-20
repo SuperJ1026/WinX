@@ -16,6 +16,8 @@ const QUICK_DOUYIN_KEY: &str = "quickDouyin";
 const AUDIO_SPECTRUM_KEY: &str = "audioSpectrum";
 const THEME_MODE_KEY: &str = "themeMode";
 const AUTO_START_KEY: &str = "autoStart";
+const AUTO_AVOID_KEY: &str = "autoAvoid";
+const AVOID_SENSITIVITY_KEY: &str = "avoidSensitivity";
 
 /// WinX 独立运行时的设置目录（`%APPDATA%\WinX`，不可用时回退到
 /// `%LOCALAPPDATA%\WinX` / 临时目录）。
@@ -195,6 +197,71 @@ impl MonitorChoice {
     }
 }
 
+/// 鼠标自动避让灵敏度（触发区外扩距离）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvoidSensitivity {
+    /// 较近触发（下方 12 DIP，左右 14 DIP）。
+    Near,
+    /// 标准触发（下方 22 DIP，左右 24 DIP）。
+    #[default]
+    Standard,
+    /// 较远触发（下方 34 DIP，左右 36 DIP）。
+    Far,
+}
+
+impl AvoidSensitivity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Near => "near",
+            Self::Standard => "standard",
+            Self::Far => "far",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "near" | "low" | "close" | "sp" | "敏感" => Some(Self::Near),
+            "standard" | "normal" | "mid" | "medium" | "default" => Some(Self::Standard),
+            "far" | "high" | "wide" => Some(Self::Far),
+            _ => None,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Near => 0,
+            Self::Standard => 1,
+            Self::Far => 2,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Near,
+            2 => Self::Far,
+            _ => Self::Standard,
+        }
+    }
+
+    /// 触发区下方外扩距离（DIP）。
+    pub const fn bottom_margin_dip(self) -> f32 {
+        match self {
+            Self::Near => 12.0,
+            Self::Standard => 22.0,
+            Self::Far => 34.0,
+        }
+    }
+
+    /// 触发区左右外扩距离（DIP）。
+    pub const fn horizontal_margin_dip(self) -> f32 {
+        match self {
+            Self::Near => 14.0,
+            Self::Standard => 24.0,
+            Self::Far => 36.0,
+        }
+    }
+}
+
 /// WinX 设置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinxSettings {
@@ -214,6 +281,10 @@ pub struct WinxSettings {
     pub theme_mode: ThemeChoice,
     /// 开机自动启动（默认关闭，写入当前用户 Run 启动项）。
     pub auto_start: bool,
+    /// 鼠标靠近自动避让（默认开启）：收起态胶囊向上收缩仅保留极小贴顶边界。
+    pub auto_avoid: bool,
+    /// 自动避让灵敏度（触发区外扩距离）。
+    pub avoid_sensitivity: AvoidSensitivity,
 }
 
 impl Default for WinxSettings {
@@ -227,6 +298,8 @@ impl Default for WinxSettings {
             show_audio_spectrum: true,
             theme_mode: ThemeChoice::default(),
             auto_start: false,
+            auto_avoid: true,
+            avoid_sensitivity: AvoidSensitivity::default(),
         }
     }
 }
@@ -262,6 +335,8 @@ impl WinxSettings {
             AUDIO_SPECTRUM_KEY: self.show_audio_spectrum,
             THEME_MODE_KEY: self.theme_mode.as_str(),
             AUTO_START_KEY: self.auto_start,
+            AUTO_AVOID_KEY: self.auto_avoid,
+            AVOID_SENSITIVITY_KEY: self.avoid_sensitivity.as_str(),
         })
     }
 
@@ -306,6 +381,16 @@ impl WinxSettings {
         }
         if let Some(auto_start) = value.get(AUTO_START_KEY).and_then(Value::as_bool) {
             settings.auto_start = auto_start;
+        }
+        if let Some(auto_avoid) = value.get(AUTO_AVOID_KEY).and_then(Value::as_bool) {
+            settings.auto_avoid = auto_avoid;
+        }
+        if let Some(sensitivity) = value
+            .get(AVOID_SENSITIVITY_KEY)
+            .and_then(Value::as_str)
+            .and_then(AvoidSensitivity::parse)
+        {
+            settings.avoid_sensitivity = sensitivity;
         }
         settings
     }
@@ -366,6 +451,20 @@ impl WinxSettings {
         }
         if let Some(value) = object.get(AUTO_START_KEY) {
             self.auto_start = parse_bool_value(AUTO_START_KEY, value)?;
+        }
+        if let Some(value) = object.get(AUTO_AVOID_KEY) {
+            self.auto_avoid = parse_bool_value(AUTO_AVOID_KEY, value)?;
+        }
+        if let Some(value) = object.get(AVOID_SENSITIVITY_KEY) {
+            let Some(text) = value.as_str() else {
+                return Err("avoidSensitivity 必须是字符串（near / standard / far）".to_string());
+            };
+            let Some(sensitivity) = AvoidSensitivity::parse(text) else {
+                return Err(format!(
+                    "未知的避让灵敏度：{text}（可用 near / standard / far）"
+                ));
+            };
+            self.avoid_sensitivity = sensitivity;
         }
         Ok(())
     }
@@ -490,6 +589,23 @@ mod tests {
         assert!(settings
             .apply_patch(&json!({ "autoStart": "yes" }))
             .is_err());
+        assert!(settings.auto_avoid);
+        assert_eq!(settings.avoid_sensitivity, AvoidSensitivity::Standard);
+        settings
+            .apply_patch(&json!({ "autoAvoid": false, "avoidSensitivity": "far" }))
+            .unwrap();
+        assert!(!settings.auto_avoid);
+        assert_eq!(settings.avoid_sensitivity, AvoidSensitivity::Far);
+        assert_eq!(
+            AvoidSensitivity::parse("NEAR"),
+            Some(AvoidSensitivity::Near)
+        );
+        assert!(settings
+            .apply_patch(&json!({ "avoidSensitivity": "nope" }))
+            .is_err());
+        assert!(settings
+            .apply_patch(&json!({ "autoAvoid": "off" }))
+            .is_err());
         let json = settings.to_json();
         assert_eq!(json["hideOnFullscreen"], json!(false));
         assert_eq!(json["monitor"], json!("display2"));
@@ -498,6 +614,8 @@ mod tests {
         assert_eq!(json["audioSpectrum"], json!(false));
         assert_eq!(json["themeMode"], json!("dark"));
         assert_eq!(json["autoStart"], json!(true));
+        assert_eq!(json["autoAvoid"], json!(false));
+        assert_eq!(json["avoidSensitivity"], json!("far"));
     }
 
     #[test]
@@ -519,6 +637,8 @@ mod tests {
             show_audio_spectrum: false,
             theme_mode: ThemeChoice::Dark,
             auto_start: true,
+            auto_avoid: false,
+            avoid_sensitivity: AvoidSensitivity::Near,
         };
         save(&dir, &settings).unwrap();
         assert_eq!(load(&dir), settings);

@@ -29,7 +29,8 @@ use super::ui::{
     UiState, AVOID_SLIVER_H, CANVAS_H as ISLAND_CANVAS_H, CANVAS_W as ISLAND_CANVAS_W,
 };
 use crate::settings::{
-    LyricsDisplayMode, MonitorChoice, ThemeChoice, LYRIC_OFFSET_MAX_MS, LYRIC_OFFSET_MIN_MS,
+    AvoidSensitivity, LyricsDisplayMode, MonitorChoice, ThemeChoice, LYRIC_OFFSET_MAX_MS,
+    LYRIC_OFFSET_MIN_MS,
 };
 
 const CLASS_NAME: &str = "WinXIslandWindow";
@@ -49,9 +50,6 @@ const HOTKEY_TOGGLE_ID: i32 = 0x5758;
 const HOT_ZONE_WIDTH_DIP: f32 = 220.0;
 const HOT_ZONE_HEIGHT_DIP: f32 = 6.0;
 const HOT_ZONE_DWELL_TICKS: u8 = 2;
-/// 鼠标自动避让触发区：收起态胶囊左右外扩 24 DIP、下方外扩 22 DIP。
-const AVOID_TRIGGER_MARGIN_X_DIP: f32 = 24.0;
-const AVOID_TRIGGER_MARGIN_BOTTOM_DIP: f32 = 22.0;
 /// 鼠标进入极小贴顶边界后，累计向上移动达到该距离（DIP）才向下正常显示。
 const AVOID_REVEAL_UP_DIP: f32 = 2.0;
 pub(super) const WM_APP_SHOW: u32 = WM_APP + 1;
@@ -80,6 +78,8 @@ pub struct NativeWindow {
     show_audio_spectrum: Arc<AtomicBool>,
     theme_mode: Arc<AtomicU8>,
     auto_start: Arc<AtomicBool>,
+    auto_avoid: Arc<AtomicBool>,
+    avoid_sensitivity: Arc<AtomicU8>,
     island_hwnd: Arc<AtomicIsize>,
     exit_requested: Arc<AtomicBool>,
     standalone: Arc<AtomicBool>,
@@ -103,6 +103,8 @@ impl NativeWindow {
         let show_audio_spectrum = Arc::new(AtomicBool::new(true));
         let theme_mode = Arc::new(AtomicU8::new(ThemeChoice::default().to_u8()));
         let auto_start = Arc::new(AtomicBool::new(false));
+        let auto_avoid = Arc::new(AtomicBool::new(true));
+        let avoid_sensitivity = Arc::new(AtomicU8::new(AvoidSensitivity::default().to_u8()));
         let island_hwnd = Arc::new(AtomicIsize::new(0));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let standalone = Arc::new(AtomicBool::new(false));
@@ -115,6 +117,8 @@ impl NativeWindow {
             Arc::clone(&show_audio_spectrum),
             Arc::clone(&theme_mode),
             Arc::clone(&auto_start),
+            Arc::clone(&auto_avoid),
+            Arc::clone(&avoid_sensitivity),
             Arc::clone(&island_hwnd),
             Arc::clone(&open),
             crate::settings::standalone_data_dir(),
@@ -134,6 +138,8 @@ impl NativeWindow {
             show_audio_spectrum,
             theme_mode,
             auto_start,
+            auto_avoid,
+            avoid_sensitivity,
             island_hwnd,
             exit_requested,
             standalone,
@@ -177,6 +183,8 @@ impl NativeWindow {
         let lyric_offset_ms = Arc::clone(&self.lyric_offset_ms);
         let quick_douyin = Arc::clone(&self.quick_douyin);
         let show_audio_spectrum = Arc::clone(&self.show_audio_spectrum);
+        let auto_avoid = Arc::clone(&self.auto_avoid);
+        let avoid_sensitivity = Arc::clone(&self.avoid_sensitivity);
         let island_hwnd = Arc::clone(&self.island_hwnd);
         let settings_panel = self.settings_panel.clone();
         let standalone = self.standalone.load(Ordering::SeqCst);
@@ -200,6 +208,8 @@ impl NativeWindow {
                 lyric_offset_ms,
                 quick_douyin,
                 show_audio_spectrum,
+                auto_avoid,
+                avoid_sensitivity,
                 settings_panel,
                 init.hwnd,
                 standalone,
@@ -491,6 +501,38 @@ impl NativeWindow {
         Ok(changed)
     }
 
+    /// 是否开启鼠标靠近自动避让（默认开启）。
+    pub fn auto_avoid_enabled(&self) -> bool {
+        self.auto_avoid.load(Ordering::SeqCst)
+    }
+
+    /// 开关鼠标自动避让；已打开的灵动岛会在下一次指针轮询立即生效。
+    pub fn set_auto_avoid(&self, enabled: bool) -> bool {
+        let previous = self.auto_avoid.swap(enabled, Ordering::SeqCst);
+        let changed = previous != enabled;
+        if changed {
+            self.settings_panel.refresh();
+        }
+        changed
+    }
+
+    /// 当前自动避让灵敏度（近 / 标准 / 远）。
+    pub fn avoid_sensitivity(&self) -> AvoidSensitivity {
+        AvoidSensitivity::from_u8(self.avoid_sensitivity.load(Ordering::SeqCst))
+    }
+
+    /// 设置自动避让灵敏度；返回是否发生变化。
+    pub fn set_avoid_sensitivity(&self, sensitivity: AvoidSensitivity) -> bool {
+        let previous = self
+            .avoid_sensitivity
+            .swap(sensitivity.to_u8(), Ordering::SeqCst);
+        let changed = previous != sensitivity.to_u8();
+        if changed {
+            self.settings_panel.refresh();
+        }
+        changed
+    }
+
     /// 打开（或重新显示）原生独立设置面板。
     pub fn open_settings_panel(&self) -> Result<(), String> {
         self.settings_panel.show()
@@ -672,11 +714,12 @@ fn cursor_in_avoid_zone(
     height: f32,
     cursor: (i32, i32),
     scale: f32,
+    sensitivity: AvoidSensitivity,
 ) -> bool {
     let x = cursor.0 as f32;
     let y = cursor.1 as f32;
-    let margin_x = AVOID_TRIGGER_MARGIN_X_DIP * scale;
-    let margin_bottom = AVOID_TRIGGER_MARGIN_BOTTOM_DIP * scale;
+    let margin_x = sensitivity.horizontal_margin_dip() * scale;
+    let margin_bottom = sensitivity.bottom_margin_dip() * scale;
     x >= left - margin_x
         && x < left + width + margin_x
         && y >= top
@@ -699,6 +742,8 @@ struct IslandApp {
     lyric_offset_ms: Arc<AtomicI32>,
     quick_douyin: Arc<AtomicBool>,
     show_audio_spectrum: Arc<AtomicBool>,
+    auto_avoid: Arc<AtomicBool>,
+    avoid_sensitivity: Arc<AtomicU8>,
     island_height: Arc<AtomicU32>,
     open_flag: Arc<AtomicBool>,
     expanded_flag: Arc<AtomicBool>,
@@ -734,6 +779,8 @@ impl IslandApp {
         lyric_offset_ms: Arc<AtomicI32>,
         quick_douyin: Arc<AtomicBool>,
         show_audio_spectrum: Arc<AtomicBool>,
+        auto_avoid: Arc<AtomicBool>,
+        avoid_sensitivity: Arc<AtomicU8>,
         settings_panel: SettingsPanelHost,
         hwnd: isize,
         standalone: bool,
@@ -776,6 +823,8 @@ impl IslandApp {
             lyric_offset_ms,
             quick_douyin,
             show_audio_spectrum,
+            auto_avoid,
+            avoid_sensitivity,
             island_height,
             open_flag,
             expanded_flag,
@@ -1257,9 +1306,27 @@ impl IslandApp {
         }
 
         self.was_lbutton_down = button_down(VK_LBUTTON.0);
+        if !self.auto_avoid.load(Ordering::SeqCst) {
+            // 关闭自动避让：若正处于收缩态立即恢复，并重置触发状态等待重新开启。
+            self.avoid_tracker.reset_armed();
+            if self.ui.is_avoiding() {
+                self.ui.set_avoided(false);
+                env.request_animation();
+            }
+            return;
+        }
         let scale = env.scale();
+        let sensitivity = AvoidSensitivity::from_u8(self.avoid_sensitivity.load(Ordering::SeqCst));
         let (left, top, width, height) = self.island_screen_rect(env);
-        let in_zone = cursor_in_avoid_zone(left, top, width, height, (cursor.x, cursor.y), scale);
+        let in_zone = cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (cursor.x, cursor.y),
+            scale,
+            sensitivity,
+        );
         let in_sliver = cursor_in_avoid_sliver(left, top, width, (cursor.x, cursor.y), scale);
         let signal = self.avoid_tracker.step(
             (cursor.x, cursor.y),
@@ -1619,14 +1686,15 @@ mod tests {
     #[test]
     fn avoid_zone_and_tiny_sliver_geometry() {
         let (left, top, width, height) = (900.0, 0.0, 144.0, 34.0);
-        // 靠近（左右 24、下方 22 的外扩区域）命中触发区。
+        // 靠近（标准：左右 24、下方 22 的外扩区域）命中触发区。
         assert!(cursor_in_avoid_zone(
             left,
             top,
             width,
             height,
             (888, 40),
-            1.0
+            1.0,
+            AvoidSensitivity::Standard
         ));
         assert!(cursor_in_avoid_zone(
             left,
@@ -1634,7 +1702,8 @@ mod tests {
             width,
             height,
             (960, 55),
-            1.0
+            1.0,
+            AvoidSensitivity::Standard
         ));
         assert!(!cursor_in_avoid_zone(
             left,
@@ -1642,7 +1711,8 @@ mod tests {
             width,
             height,
             (960, 57),
-            1.0
+            1.0,
+            AvoidSensitivity::Standard
         ));
         assert!(!cursor_in_avoid_zone(
             left,
@@ -1650,7 +1720,27 @@ mod tests {
             width,
             height,
             (875, 20),
-            1.0
+            1.0,
+            AvoidSensitivity::Standard
+        ));
+        // 近 / 远灵敏度扩展或收紧触发区。
+        assert!(!cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (960, 50),
+            1.0,
+            AvoidSensitivity::Near
+        ));
+        assert!(cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (960, 65),
+            1.0,
+            AvoidSensitivity::Far
         ));
         // 极小边界仅覆盖顶部 AVOID_SLIVER_H 高度。
         assert!(cursor_in_avoid_sliver(left, top, width, (960, 5), 1.0));

@@ -27,6 +27,8 @@ fn apply_settings_to_window(window: &native::NativeWindow, settings: settings::W
     window.set_quick_douyin(settings.quick_douyin);
     window.set_show_audio_spectrum(settings.show_audio_spectrum);
     window.set_theme_mode(settings.theme_mode);
+    window.set_auto_avoid(settings.auto_avoid);
+    window.set_avoid_sensitivity(settings.avoid_sensitivity);
     if let Err(error) = window.set_auto_start(settings.auto_start) {
         eprintln!("[winx] 同步开机自启动设置失败：{error}");
     }

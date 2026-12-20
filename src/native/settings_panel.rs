@@ -27,8 +27,8 @@ use super::app::{
 };
 use super::icons::{draw_icon, Icon};
 use crate::settings::{
-    self, LyricsDisplayMode, MonitorChoice, ThemeChoice, WinxSettings, LYRIC_OFFSET_MAX_MS,
-    LYRIC_OFFSET_MIN_MS,
+    self, AvoidSensitivity, LyricsDisplayMode, MonitorChoice, ThemeChoice, WinxSettings,
+    LYRIC_OFFSET_MAX_MS, LYRIC_OFFSET_MIN_MS,
 };
 use crate::theme;
 
@@ -46,28 +46,32 @@ const TIMER_THEME_ID: usize = 30;
 const TIMER_THEME_INTERVAL: u32 = 1000;
 
 // 控件命中矩形（与绘制布局严格一致）。
-const CLOSE_RECT: Rect = Rect::new(430.0, 34.0, 28.0, 28.0);
-const LYRICS_ISLAND_RECT: Rect = Rect::new(267.0, 101.0, 95.0, 28.0);
-const LYRICS_OVERLAY_RECT: Rect = Rect::new(366.0, 101.0, 95.0, 28.0);
-const FULLSCREEN_SWITCH_RECT: Rect = Rect::new(410.0, 148.0, 50.0, 40.0);
-const AUDIO_SPECTRUM_SWITCH_RECT: Rect = Rect::new(410.0, 208.0, 50.0, 40.0);
-const THEME_SYSTEM_RECT: Rect = Rect::new(267.0, 265.0, 63.0, 28.0);
-const THEME_LIGHT_RECT: Rect = Rect::new(331.0, 265.0, 63.0, 28.0);
-const THEME_DARK_RECT: Rect = Rect::new(395.0, 265.0, 65.0, 28.0);
-const AUTO_START_SWITCH_RECT: Rect = Rect::new(410.0, 302.0, 50.0, 40.0);
+const CLOSE_RECT: Rect = Rect::new(430.0, 28.0, 28.0, 28.0);
+const LYRICS_ISLAND_RECT: Rect = Rect::new(267.0, 83.0, 95.0, 28.0);
+const LYRICS_OVERLAY_RECT: Rect = Rect::new(366.0, 83.0, 95.0, 28.0);
+const FULLSCREEN_SWITCH_RECT: Rect = Rect::new(410.0, 124.0, 50.0, 40.0);
+const AUDIO_SPECTRUM_SWITCH_RECT: Rect = Rect::new(410.0, 178.0, 50.0, 40.0);
+const THEME_SYSTEM_RECT: Rect = Rect::new(267.0, 235.0, 63.0, 28.0);
+const THEME_LIGHT_RECT: Rect = Rect::new(331.0, 235.0, 63.0, 28.0);
+const THEME_DARK_RECT: Rect = Rect::new(395.0, 235.0, 65.0, 28.0);
+const AUTO_START_SWITCH_RECT: Rect = Rect::new(410.0, 278.0, 50.0, 40.0);
+const AUTO_AVOID_SWITCH_RECT: Rect = Rect::new(410.0, 328.0, 50.0, 40.0);
+const AVOID_NEAR_RECT: Rect = Rect::new(239.0, 335.0, 50.0, 28.0);
+const AVOID_STANDARD_RECT: Rect = Rect::new(291.0, 335.0, 50.0, 28.0);
+const AVOID_FAR_RECT: Rect = Rect::new(343.0, 335.0, 48.0, 28.0);
 const MONITOR_X0: f32 = 36.0;
-const MONITOR_Y: f32 = 404.0;
+const MONITOR_Y: f32 = 422.0;
 const MONITOR_W: f32 = 80.0;
 const MONITOR_H: f32 = 30.0;
 const MONITOR_GAP: f32 = 7.0;
-const OFFSET_MINUS_RECT: Rect = Rect::new(36.0, 494.0, 40.0, 30.0);
-const OFFSET_PLUS_RECT: Rect = Rect::new(346.0, 494.0, 40.0, 30.0);
-const OFFSET_RESET_RECT: Rect = Rect::new(396.0, 494.0, 68.0, 30.0);
-const OFFSET_SLIDER_HIT: Rect = Rect::new(84.0, 488.0, 252.0, 42.0);
+const OFFSET_MINUS_RECT: Rect = Rect::new(36.0, 504.0, 40.0, 30.0);
+const OFFSET_PLUS_RECT: Rect = Rect::new(346.0, 504.0, 40.0, 30.0);
+const OFFSET_RESET_RECT: Rect = Rect::new(396.0, 504.0, 68.0, 30.0);
+const OFFSET_SLIDER_HIT: Rect = Rect::new(84.0, 498.0, 252.0, 42.0);
 const OFFSET_TRACK_X: f32 = 92.0;
-const OFFSET_TRACK_Y: f32 = 509.0;
+const OFFSET_TRACK_Y: f32 = 519.0;
 const OFFSET_TRACK_W: f32 = 242.0;
-const QUICK_DOUYIN_SWITCH_RECT: Rect = Rect::new(410.0, 560.0, 50.0, 40.0);
+const QUICK_DOUYIN_SWITCH_RECT: Rect = Rect::new(410.0, 568.0, 50.0, 40.0);
 const TOGGLE_ISLAND_RECT: Rect = Rect::new(36.0, 670.0, 124.0, 36.0);
 const CLOSE_PANEL_RECT: Rect = Rect::new(172.0, 670.0, 96.0, 36.0);
 const EXIT_RECT: Rect = Rect::new(280.0, 670.0, 84.0, 36.0);
@@ -113,6 +117,8 @@ enum PanelHit {
     AudioSpectrum,
     Theme(ThemeChoice),
     AutoStart,
+    AutoAvoid,
+    AvoidSensitivity(AvoidSensitivity),
     QuickDouyin,
     Monitor(MonitorChoice),
     OffsetMinus,
@@ -139,6 +145,19 @@ fn hit_at(x: f32, y: f32, show_exit: bool, quick_douyin: bool) -> Option<PanelHi
         (THEME_LIGHT_RECT, PanelHit::Theme(ThemeChoice::Light)),
         (THEME_DARK_RECT, PanelHit::Theme(ThemeChoice::Dark)),
         (AUTO_START_SWITCH_RECT, PanelHit::AutoStart),
+        (AUTO_AVOID_SWITCH_RECT, PanelHit::AutoAvoid),
+        (
+            AVOID_NEAR_RECT,
+            PanelHit::AvoidSensitivity(AvoidSensitivity::Near),
+        ),
+        (
+            AVOID_STANDARD_RECT,
+            PanelHit::AvoidSensitivity(AvoidSensitivity::Standard),
+        ),
+        (
+            AVOID_FAR_RECT,
+            PanelHit::AvoidSensitivity(AvoidSensitivity::Far),
+        ),
         (QUICK_DOUYIN_SWITCH_RECT, PanelHit::QuickDouyin),
         (OFFSET_MINUS_RECT, PanelHit::OffsetMinus),
         (OFFSET_PLUS_RECT, PanelHit::OffsetPlus),
@@ -175,6 +194,8 @@ struct PanelShared {
     show_audio_spectrum: Arc<AtomicBool>,
     theme_mode: Arc<AtomicU8>,
     auto_start: Arc<AtomicBool>,
+    auto_avoid: Arc<AtomicBool>,
+    avoid_sensitivity: Arc<AtomicU8>,
     island_hwnd: Arc<AtomicIsize>,
     island_visible: Arc<AtomicBool>,
     data_dir: Mutex<PathBuf>,
@@ -193,6 +214,10 @@ impl PanelShared {
             show_audio_spectrum: self.show_audio_spectrum.load(Ordering::SeqCst),
             theme_mode: ThemeChoice::from_u8(self.theme_mode.load(Ordering::SeqCst)),
             auto_start: self.auto_start.load(Ordering::SeqCst),
+            auto_avoid: self.auto_avoid.load(Ordering::SeqCst),
+            avoid_sensitivity: AvoidSensitivity::from_u8(
+                self.avoid_sensitivity.load(Ordering::SeqCst),
+            ),
         }
     }
 
@@ -263,6 +288,8 @@ impl SettingsPanelHost {
         show_audio_spectrum: Arc<AtomicBool>,
         theme_mode: Arc<AtomicU8>,
         auto_start: Arc<AtomicBool>,
+        auto_avoid: Arc<AtomicBool>,
+        avoid_sensitivity: Arc<AtomicU8>,
         island_hwnd: Arc<AtomicIsize>,
         island_visible: Arc<AtomicBool>,
         data_dir: PathBuf,
@@ -278,6 +305,8 @@ impl SettingsPanelHost {
                 show_audio_spectrum,
                 theme_mode,
                 auto_start,
+                auto_avoid,
+                avoid_sensitivity,
                 island_hwnd,
                 island_visible,
                 data_dir: Mutex::new(data_dir),
@@ -479,6 +508,17 @@ impl SettingsPanelApp {
                     }
                 }
             }
+            PanelHit::AutoAvoid => {
+                let next = !self.shared.auto_avoid.load(Ordering::SeqCst);
+                self.shared.auto_avoid.store(next, Ordering::SeqCst);
+                self.save_error = self.shared.save().err();
+            }
+            PanelHit::AvoidSensitivity(sensitivity) => {
+                self.shared
+                    .avoid_sensitivity
+                    .store(sensitivity.to_u8(), Ordering::SeqCst);
+                self.save_error = self.shared.save().err();
+            }
             PanelHit::QuickDouyin => {
                 let next = !self.shared.quick_douyin.load(Ordering::SeqCst);
                 self.shared.quick_douyin.store(next, Ordering::SeqCst);
@@ -545,6 +585,10 @@ impl LayeredApp for SettingsPanelApp {
             show_audio_spectrum: self.shared.show_audio_spectrum.load(Ordering::SeqCst),
             theme_mode: ThemeChoice::from_u8(self.shared.theme_mode.load(Ordering::SeqCst)),
             auto_start: self.shared.auto_start.load(Ordering::SeqCst),
+            auto_avoid: self.shared.auto_avoid.load(Ordering::SeqCst),
+            avoid_sensitivity: AvoidSensitivity::from_u8(
+                self.shared.avoid_sensitivity.load(Ordering::SeqCst),
+            ),
             island_visible: self.shared.island_visible.load(Ordering::SeqCst),
             hover: self.hover,
             pressed: self.pressed,
@@ -695,6 +739,8 @@ struct PanelView<'a> {
     show_audio_spectrum: bool,
     theme_mode: ThemeChoice,
     auto_start: bool,
+    auto_avoid: bool,
+    avoid_sensitivity: AvoidSensitivity,
     island_visible: bool,
     hover: Option<PanelHit>,
     pressed: Option<PanelHit>,
@@ -722,7 +768,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.stroke_round_rect(CARD.inset(1.3, 1.3), 22.7, palette.overlay(0.04), 1.0);
 
     // 头部：品牌块 + 标题 + 关闭按钮。
-    let logo = Rect::new(36.0, 34.0, 38.0, 38.0);
+    let logo = Rect::new(36.0, 28.0, 38.0, 38.0);
     gfx.glow_tinted(
         logo.x + logo.w * 0.5,
         logo.y + logo.h * 0.5,
@@ -742,7 +788,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.text(
         "WinX 设置",
         Font::TitleLarge,
-        Rect::new(86.0, 31.0, 260.0, 24.0),
+        Rect::new(86.0, 25.0, 260.0, 24.0),
         palette.text_primary,
         TextAlign::Left,
         VAlign::Center,
@@ -753,7 +799,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
             env!("CARGO_PKG_VERSION")
         ),
         Font::Caption,
-        Rect::new(86.0, 53.0, 370.0, 16.0),
+        Rect::new(86.0, 47.0, 370.0, 16.0),
         palette.text_secondary,
         TextAlign::Left,
         VAlign::Center,
@@ -780,24 +826,24 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         1.7,
     );
 
-    gfx.line(36.0, 86.0, 464.0, 86.0, palette.overlay(0.08), 1.0);
+    gfx.line(36.0, 74.0, 464.0, 74.0, palette.overlay(0.08), 1.0);
 
     // 歌词显示位置。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 96.0, 200.0, 20.0),
-        Rect::new(36.0, 116.0, 200.0, 16.0),
+        Rect::new(36.0, 80.0, 200.0, 20.0),
+        Rect::new(36.0, 100.0, 200.0, 16.0),
         "歌词显示位置",
         "灵动岛内或独立歌词胶囊",
     );
     gfx.fill_round_rect(
-        Rect::new(264.0, 98.0, 200.0, 34.0),
+        Rect::new(264.0, 80.0, 200.0, 34.0),
         11.0,
         palette.overlay(0.06),
     );
     gfx.stroke_round_rect(
-        Rect::new(264.5, 98.5, 199.0, 33.0),
+        Rect::new(264.5, 80.5, 199.0, 33.0),
         10.5,
         palette.overlay(0.07),
         1.0,
@@ -825,12 +871,12 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 152.0, 260.0, 20.0),
-        Rect::new(36.0, 172.0, 320.0, 16.0),
+        Rect::new(36.0, 128.0, 260.0, 20.0),
+        Rect::new(36.0, 148.0, 320.0, 16.0),
         "全屏时自动隐藏",
         "全屏应用、游戏或演示时自动避让",
     );
-    let switch_track = Rect::new(414.0, 156.0, 42.0, 24.0);
+    let switch_track = Rect::new(414.0, 132.0, 42.0, 24.0);
     if view.hover == Some(PanelHit::Fullscreen) || view.pressed == Some(PanelHit::Fullscreen) {
         gfx.fill_round_rect(FULLSCREEN_SWITCH_RECT, 14.0, palette.overlay(0.05));
     }
@@ -854,18 +900,18 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.fill_round_rect(knob, 9.0, Color::rgb(0xFFFFFF));
     gfx.stroke_round_rect(knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
 
-    gfx.line(36.0, 204.0, 464.0, 204.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 172.0, 464.0, 172.0, palette.overlay(0.07), 1.0);
 
     // 真实音频频谱（默认开启）：展开媒体面板右侧与歌词胶囊内显示跳动频谱。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 212.0, 260.0, 20.0),
-        Rect::new(36.0, 232.0, 360.0, 16.0),
+        Rect::new(36.0, 182.0, 260.0, 20.0),
+        Rect::new(36.0, 202.0, 360.0, 16.0),
         "音频频谱",
         "展开媒体面板和歌词胶囊右侧显示真实跳动频谱（默认开启）",
     );
-    let spectrum_track = Rect::new(414.0, 216.0, 42.0, 24.0);
+    let spectrum_track = Rect::new(414.0, 186.0, 42.0, 24.0);
     if view.hover == Some(PanelHit::AudioSpectrum) || view.pressed == Some(PanelHit::AudioSpectrum)
     {
         gfx.fill_round_rect(AUDIO_SPECTRUM_SWITCH_RECT, 14.0, palette.overlay(0.05));
@@ -890,24 +936,24 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.fill_round_rect(spectrum_knob, 9.0, Color::rgb(0xFFFFFF));
     gfx.stroke_round_rect(spectrum_knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
 
-    gfx.line(36.0, 258.0, 464.0, 258.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 226.0, 464.0, 226.0, palette.overlay(0.07), 1.0);
 
     // 主题模式（跟随系统 / 浅色 / 深色）。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 264.0, 200.0, 20.0),
-        Rect::new(36.0, 282.0, 226.0, 16.0),
+        Rect::new(36.0, 234.0, 200.0, 20.0),
+        Rect::new(36.0, 252.0, 226.0, 16.0),
         "主题模式",
         "跟随系统或固定浅色 / 深色主题",
     );
     gfx.fill_round_rect(
-        Rect::new(264.0, 262.0, 200.0, 34.0),
+        Rect::new(264.0, 232.0, 200.0, 34.0),
         11.0,
         palette.overlay(0.06),
     );
     gfx.stroke_round_rect(
-        Rect::new(264.5, 262.5, 199.0, 33.0),
+        Rect::new(264.5, 232.5, 199.0, 33.0),
         10.5,
         palette.overlay(0.07),
         1.0,
@@ -928,18 +974,18 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         );
     }
 
-    gfx.line(36.0, 300.0, 464.0, 300.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 274.0, 464.0, 274.0, palette.overlay(0.07), 1.0);
 
     // 开机自动启动。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 306.0, 260.0, 20.0),
-        Rect::new(36.0, 324.0, 360.0, 16.0),
+        Rect::new(36.0, 282.0, 260.0, 20.0),
+        Rect::new(36.0, 300.0, 360.0, 16.0),
         "开机自动启动",
         "登录 Windows 后自动启动 WinX（当前用户启动项）",
     );
-    let auto_start_track = Rect::new(414.0, 310.0, 42.0, 24.0);
+    let auto_start_track = Rect::new(414.0, 286.0, 42.0, 24.0);
     if view.hover == Some(PanelHit::AutoStart) || view.pressed == Some(PanelHit::AutoStart) {
         gfx.fill_round_rect(AUTO_START_SWITCH_RECT, 14.0, palette.overlay(0.05));
     }
@@ -963,14 +1009,75 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.fill_round_rect(auto_start_knob, 9.0, Color::rgb(0xFFFFFF));
     gfx.stroke_round_rect(auto_start_knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
 
-    gfx.line(36.0, 344.0, 464.0, 344.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 326.0, 464.0, 326.0, palette.overlay(0.07), 1.0);
+
+    // 鼠标自动避让：靠近向上收缩保留极小边界；灵敏度可选近/中/远触发距离。
+    draw_section_label(
+        gfx,
+        palette,
+        Rect::new(36.0, 334.0, 196.0, 20.0),
+        Rect::new(36.0, 352.0, 196.0, 16.0),
+        "鼠标自动避让",
+        "靠近上收 · 边界上推唤出",
+    );
+    gfx.fill_round_rect(
+        Rect::new(236.0, 332.0, 158.0, 34.0),
+        11.0,
+        palette.overlay(0.06),
+    );
+    gfx.stroke_round_rect(
+        Rect::new(236.5, 332.5, 157.0, 33.0),
+        10.5,
+        palette.overlay(0.07),
+        1.0,
+    );
+    for (rect, sensitivity, label) in [
+        (AVOID_NEAR_RECT, AvoidSensitivity::Near, "近"),
+        (AVOID_STANDARD_RECT, AvoidSensitivity::Standard, "中"),
+        (AVOID_FAR_RECT, AvoidSensitivity::Far, "远"),
+    ] {
+        draw_segment(
+            gfx,
+            palette,
+            rect,
+            label,
+            view.avoid_sensitivity == sensitivity,
+            view.hover == Some(PanelHit::AvoidSensitivity(sensitivity)),
+            view.pressed == Some(PanelHit::AvoidSensitivity(sensitivity)),
+        );
+    }
+    let auto_avoid_track = Rect::new(414.0, 336.0, 42.0, 24.0);
+    if view.hover == Some(PanelHit::AutoAvoid) || view.pressed == Some(PanelHit::AutoAvoid) {
+        gfx.fill_round_rect(AUTO_AVOID_SWITCH_RECT, 14.0, palette.overlay(0.05));
+    }
+    if view.auto_avoid {
+        gfx.fill_accent_round_rect(auto_avoid_track, 12.0, 1.0);
+    } else {
+        gfx.fill_round_rect(auto_avoid_track, 12.0, palette.overlay(0.14));
+        gfx.stroke_round_rect(
+            auto_avoid_track.inset(0.5, 0.5),
+            11.5,
+            palette.overlay(0.10),
+            1.0,
+        );
+    }
+    let auto_avoid_knob_x = if view.auto_avoid {
+        auto_avoid_track.x + auto_avoid_track.w - 21.0
+    } else {
+        auto_avoid_track.x + 3.0
+    };
+    let auto_avoid_knob = Rect::new(auto_avoid_knob_x, auto_avoid_track.y + 3.0, 18.0, 18.0);
+    gfx.fill_round_rect(auto_avoid_knob, 9.0, Color::rgb(0xFFFFFF));
+    gfx.stroke_round_rect(auto_avoid_knob, 9.0, Color::rgba(0x000000, 0.10), 0.8);
+
+    gfx.line(36.0, 376.0, 464.0, 376.0, palette.overlay(0.07), 1.0);
 
     // 停靠显示器。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 354.0, 240.0, 20.0),
-        Rect::new(36.0, 374.0, 360.0, 16.0),
+        Rect::new(36.0, 384.0, 240.0, 20.0),
+        Rect::new(36.0, 404.0, 360.0, 16.0),
         "停靠显示器",
         "多屏时固定停靠，或跟随鼠标所在屏幕",
     );
@@ -987,13 +1094,13 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         );
     }
 
-    gfx.line(36.0, 450.0, 464.0, 450.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 462.0, 464.0, 462.0, palette.overlay(0.07), 1.0);
 
     // 歌词偏移校准。
     gfx.text(
         "歌词偏移校准",
         Font::Emphasis,
-        Rect::new(36.0, 462.0, 200.0, 20.0),
+        Rect::new(36.0, 472.0, 200.0, 20.0),
         palette.text_primary,
         TextAlign::Left,
         VAlign::Center,
@@ -1002,7 +1109,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
         gfx,
         &format_offset(view.lyric_offset_ms),
         Font::Emphasis,
-        Rect::new(300.0, 462.0, 164.0, 20.0),
+        Rect::new(300.0, 472.0, 164.0, 20.0),
         accent,
     );
 
@@ -1060,24 +1167,24 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     gfx.text(
         "范围 -5000 ~ +5000 ms · 正值歌词提前，负值延后",
         Font::Caption,
-        Rect::new(36.0, 530.0, 428.0, 16.0),
+        Rect::new(36.0, 540.0, 428.0, 16.0),
         palette.text_secondary,
         TextAlign::Left,
         VAlign::Center,
     );
 
-    gfx.line(36.0, 556.0, 464.0, 556.0, palette.overlay(0.07), 1.0);
+    gfx.line(36.0, 564.0, 464.0, 564.0, palette.overlay(0.07), 1.0);
 
     // 快捷刷抖音（可选功能，默认关闭）。
     draw_section_label(
         gfx,
         palette,
-        Rect::new(36.0, 564.0, 260.0, 20.0),
-        Rect::new(36.0, 584.0, 360.0, 16.0),
+        Rect::new(36.0, 572.0, 260.0, 20.0),
+        Rect::new(36.0, 592.0, 360.0, 16.0),
         "快捷刷抖音",
         "可选功能，默认关闭；开启后快速打开应用内抖音窗口",
     );
-    let quick_track = Rect::new(414.0, 568.0, 42.0, 24.0);
+    let quick_track = Rect::new(414.0, 576.0, 42.0, 24.0);
     if view.hover == Some(PanelHit::QuickDouyin) || view.pressed == Some(PanelHit::QuickDouyin) {
         gfx.fill_round_rect(QUICK_DOUYIN_SWITCH_RECT, 14.0, palette.overlay(0.05));
     }
@@ -1440,6 +1547,8 @@ pub(crate) fn render_preview_png(path: &Path, scale: f32, light: bool) -> Result
             show_audio_spectrum: true,
             theme_mode: ThemeChoice::System,
             auto_start: false,
+            auto_avoid: true,
+            avoid_sensitivity: AvoidSensitivity::Standard,
             island_visible: true,
             hover: Some(PanelHit::LyricsIsland),
             pressed: None,
@@ -1523,6 +1632,32 @@ mod tests {
                 true
             ),
             Some(PanelHit::AutoStart)
+        );
+        assert_eq!(
+            hit_at(
+                AUTO_AVOID_SWITCH_RECT.x + 4.0,
+                AUTO_AVOID_SWITCH_RECT.y + 4.0,
+                true,
+                true
+            ),
+            Some(PanelHit::AutoAvoid)
+        );
+        assert_eq!(
+            hit_at(AVOID_NEAR_RECT.x + 4.0, AVOID_NEAR_RECT.y + 4.0, true, true),
+            Some(PanelHit::AvoidSensitivity(AvoidSensitivity::Near))
+        );
+        assert_eq!(
+            hit_at(
+                AVOID_STANDARD_RECT.x + 4.0,
+                AVOID_STANDARD_RECT.y + 4.0,
+                true,
+                true
+            ),
+            Some(PanelHit::AvoidSensitivity(AvoidSensitivity::Standard))
+        );
+        assert_eq!(
+            hit_at(AVOID_FAR_RECT.x + 4.0, AVOID_FAR_RECT.y + 4.0, true, true),
+            Some(PanelHit::AvoidSensitivity(AvoidSensitivity::Far))
         );
         assert_eq!(
             hit_at(
@@ -1662,6 +1797,8 @@ mod tests {
             show_audio_spectrum: true,
             theme_mode: ThemeChoice::System,
             auto_start: false,
+            auto_avoid: true,
+            avoid_sensitivity: AvoidSensitivity::Standard,
             island_visible: false,
             hover: None,
             pressed: None,
@@ -1700,6 +1837,8 @@ mod tests {
             show_audio_spectrum: Arc::new(AtomicBool::new(true)),
             theme_mode: Arc::new(AtomicU8::new(ThemeChoice::System.to_u8())),
             auto_start: Arc::new(AtomicBool::new(false)),
+            auto_avoid: Arc::new(AtomicBool::new(true)),
+            avoid_sensitivity: Arc::new(AtomicU8::new(AvoidSensitivity::Standard.to_u8())),
             island_hwnd: Arc::new(AtomicIsize::new(0)),
             island_visible: Arc::new(AtomicBool::new(true)),
             data_dir: Mutex::new(dir.clone()),
@@ -1718,6 +1857,10 @@ mod tests {
             .theme_mode
             .store(ThemeChoice::Dark.to_u8(), Ordering::SeqCst);
         shared.auto_start.store(true, Ordering::SeqCst);
+        shared.auto_avoid.store(false, Ordering::SeqCst);
+        shared
+            .avoid_sensitivity
+            .store(AvoidSensitivity::Far.to_u8(), Ordering::SeqCst);
         shared.save().expect("应保存设置");
         assert_eq!(
             settings::load(&dir),
@@ -1730,6 +1873,8 @@ mod tests {
                 show_audio_spectrum: true,
                 theme_mode: ThemeChoice::Dark,
                 auto_start: true,
+                auto_avoid: false,
+                avoid_sensitivity: AvoidSensitivity::Far,
             }
         );
         assert!(shared.island_visible.load(Ordering::SeqCst));

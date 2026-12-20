@@ -188,6 +188,17 @@ pub(crate) fn parse_word_tagged_line(
     open: char,
     close: char,
 ) -> (String, Vec<LyricWord>) {
+    parse_word_tagged_line_with_offsets(raw, line_start_ms, open, close, false)
+}
+
+/// 与 [`parse_word_tagged_line`] 相同，但可指定标签内偏移是否已是绝对时间轴（网易云 YRC 两种写法兼容）。
+fn parse_word_tagged_line_with_offsets(
+    raw: &str,
+    line_start_ms: u64,
+    open: char,
+    close: char,
+    offsets_absolute: bool,
+) -> (String, Vec<LyricWord>) {
     let mut output = String::with_capacity(raw.len());
     let mut words: Vec<LyricWord> = Vec::new();
     let mut chars = raw.chars().peekable();
@@ -218,7 +229,11 @@ pub(crate) fn parse_word_tagged_line(
             if closed {
                 if let Some((offset, duration)) = parse_word_tag(&inner) {
                     finalize(&mut active, &mut words, char_count);
-                    let start = line_start_ms.saturating_add(offset);
+                    let start = if offsets_absolute {
+                        offset
+                    } else {
+                        line_start_ms.saturating_add(offset)
+                    };
                     pending = Some((start, start.saturating_add(duration).max(start + 1)));
                     continue;
                 }
@@ -292,6 +307,99 @@ fn parse_word_tag(inner: &str) -> Option<(u64, u64)> {
         }
     }
     Some((offset, duration))
+}
+
+/// 判断一行 YRC 的括号时间是否已采用绝对时间轴。
+///
+/// 网易云 YRC 不同来源/版本既有 `[start,dur](start,dur,0)字`（括号内为绝对毫秒），
+/// 也有 `(0,dur,0)字`（相对行首）写法；以首个括号偏移相对行首的位置自动判别。
+fn yrc_uses_absolute_offsets(body: &str, line_start_ms: u64, line_duration_ms: u64) -> bool {
+    if line_start_ms == 0 {
+        return false;
+    }
+    let Some(open) = body.find('(') else {
+        return false;
+    };
+    let rest = &body[open + 1..];
+    let Some(close) = rest.find(')') else {
+        return false;
+    };
+    let Some((offset, _)) = parse_word_tag(&rest[..close]) else {
+        return false;
+    };
+    if offset == 0 {
+        return false;
+    }
+    offset >= line_start_ms.saturating_sub(50)
+        && offset
+            <= line_start_ms
+                .saturating_add(line_duration_ms.max(1))
+                .saturating_add(50)
+}
+
+/// 解析网易云 YRC 逐字歌词文本（`[start_ms,duration_ms](word_time,duration[,extra])字...`）。
+///
+/// 兼容括号内为绝对时间轴或相对行首偏移两种写法；解析出的 [`LyricWord`] 统一为绝对时间。
+pub fn parse_netease_yrc_text(text: &str, total_ms: Option<u64>) -> Option<Lyrics> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut timed: Vec<(u64, u64, String, Vec<LyricWord>)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim_start();
+        let Some(rest) = line.strip_prefix('[') else {
+            continue;
+        };
+        let Some(close) = rest.find(']') else {
+            continue;
+        };
+        let header = &rest[..close];
+        let Some((start_text, duration_text)) = header.split_once(',') else {
+            continue;
+        };
+        let (Ok(start_ms), Ok(duration_ms)) = (
+            start_text.trim().parse::<u64>(),
+            duration_text.trim().parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let body = &rest[close + 1..];
+        let absolute = yrc_uses_absolute_offsets(body, start_ms, duration_ms);
+        let (lyric, words) =
+            parse_word_tagged_line_with_offsets(body, start_ms, '(', ')', absolute);
+        if lyric.is_empty() {
+            continue;
+        }
+        timed.push((start_ms, start_ms.saturating_add(duration_ms), lyric, words));
+    }
+    if timed.is_empty() {
+        return None;
+    }
+    timed.sort_by_key(|entry| entry.0);
+    let mut lines: Vec<LyricLine> = timed
+        .into_iter()
+        .map(|(start_ms, end_ms, text, words)| LyricLine {
+            start_ms,
+            end_ms,
+            text,
+            words,
+        })
+        .collect();
+    let total = total_ms
+        .filter(|ms| *ms > 0)
+        .or_else(|| lines.last().map(|line| line.end_ms).filter(|ms| *ms > 0));
+    for index in 0..lines.len() {
+        if lines[index].end_ms <= lines[index].start_ms {
+            lines[index].end_ms = lines
+                .get(index + 1)
+                .map(|next| next.start_ms)
+                .or(total)
+                .unwrap_or(lines[index].start_ms.saturating_add(5000))
+                .max(lines[index].start_ms.saturating_add(1));
+        }
+    }
+    Some(Lyrics {
+        total_ms: total,
+        lines,
+    })
 }
 
 /// 解析标准 LRC 文本。
@@ -800,6 +908,33 @@ mod tests {
         assert_eq!(lyrics.current_text(8_000), Some("Falling leaves"));
         assert_eq!(lyrics.current_text(20_000), Some("Like my"));
         assert_eq!(lyrics.line_at(7_000).unwrap().start_ms, 0);
+    }
+
+    #[test]
+    fn parses_netease_yrc_absolute_and_relative_word_timings() {
+        let text = "[1000,2000](1000,500,0)Hello (1500,500,0)world\n\
+                    [4000,1000](0,400,0)第二(400,600,0)句";
+        let parsed = parse_netease_yrc_text(text, Some(10_000)).expect("应解析 YRC");
+        assert_eq!(parsed.total_ms, Some(10_000));
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "Hello world");
+        assert_eq!(parsed.lines[0].start_ms, 1_000);
+        assert_eq!(parsed.lines[0].end_ms, 3_000);
+        let absolute = &parsed.lines[0].words;
+        assert_eq!(absolute.len(), 2);
+        assert_eq!((absolute[0].start_ms, absolute[0].end_ms), (1_000, 1_500));
+        assert_eq!((absolute[0].char_start, absolute[0].char_end), (0, 6));
+        assert_eq!((absolute[1].start_ms, absolute[1].end_ms), (1_500, 2_000));
+        assert_eq!((absolute[1].char_start, absolute[1].char_end), (6, 11));
+
+        // 相对行首偏移的 YRC 行：补齐行开始时间得到绝对词级时间。
+        let relative = &parsed.lines[1].words;
+        assert_eq!(relative.len(), 2);
+        assert_eq!((relative[0].start_ms, relative[0].end_ms), (4_000, 4_400));
+        assert_eq!((relative[0].char_start, relative[0].char_end), (0, 2));
+        assert_eq!((relative[1].start_ms, relative[1].end_ms), (4_400, 5_000));
+        assert_eq!((relative[1].char_start, relative[1].char_end), (2, 3));
+        assert_eq!(parsed.line_at(1_500).unwrap().text, "Hello world");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::native::{MediaCommand, NativeWindow, WinxToastController};
-use crate::settings::{LyricsDisplayMode, MonitorChoice, ThemeChoice};
+use crate::settings::{AvoidSensitivity, LyricsDisplayMode, MonitorChoice, ThemeChoice};
 use crate::toast_api::{
     WinxToastAction, WinxToastAnchor, WinxToastEvent, WinxToastItem, WinxToastKind,
 };
@@ -65,6 +65,7 @@ enum Command {
     QuickDouyin(Option<String>),
     AudioSpectrum(Option<String>),
     AutoStart(Option<String>),
+    AutoAvoid(Option<String>),
     Settings,
     Media(MediaAction),
     Play,
@@ -207,6 +208,8 @@ fn print_help() {
         "    spectrum [on|off|toggle]        显示/开关歌词胶囊与媒体面板的真实音频频谱（默认开启）"
     );
     println!("    startup [on|off|toggle]         开机自动启动（写入当前用户 Run 启动项）");
+    println!("    avoid [on|off|toggle|near|standard|far]");
+    println!("                                    鼠标靠近自动避让开关与触发灵敏度");
     println!("    douyin [on|off|toggle|open]     快捷刷抖音开关（默认关闭）或打开应用内抖音窗口");
     println!("  显示");
     println!("    fullscreen [on|off|toggle]      全屏应用/游戏时自动隐藏避让");
@@ -300,6 +303,11 @@ fn parse_command(line: &str) -> Result<Option<Command>, String> {
             })
         }
         "startup" | "autostart" | "auto-start" => Command::AutoStart(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_ascii_lowercase())
+        }),
+        "avoid" | "auto-avoid" | "autoavoid" => Command::AutoAvoid(if rest.is_empty() {
             None
         } else {
             Some(rest.to_ascii_lowercase())
@@ -733,6 +741,8 @@ impl ConsoleState {
             show_audio_spectrum: self.window.show_audio_spectrum_enabled(),
             theme_mode: self.window.theme_mode(),
             auto_start: self.window.auto_start_enabled(),
+            auto_avoid: self.window.auto_avoid_enabled(),
+            avoid_sensitivity: self.window.avoid_sensitivity(),
         };
         if let Err(error) = crate::settings::save(&self.data_dir, &settings) {
             println!("保存设置失败：{error}");
@@ -771,6 +781,15 @@ impl ConsoleState {
             } else {
                 "关闭"
             }
+        );
+        println!(
+            "鼠标自动避让：{}（autoAvoid，灵敏度={}）",
+            if self.window.auto_avoid_enabled() {
+                "开启"
+            } else {
+                "关闭"
+            },
+            self.window.avoid_sensitivity().as_str()
         );
         println!("媒体源：{media_source}");
         println!(
@@ -888,6 +907,7 @@ impl ConsoleState {
             Command::QuickDouyin(arg) => self.apply_quick_douyin(arg),
             Command::AudioSpectrum(arg) => self.apply_audio_spectrum(arg),
             Command::AutoStart(arg) => self.apply_auto_start(arg),
+            Command::AutoAvoid(arg) => self.apply_auto_avoid(arg),
             Command::Settings => match self.window.open_settings_panel() {
                 Ok(()) => println!("已打开 WinX 独立设置面板"),
                 Err(error) => println!("打开设置面板失败：{error}"),
@@ -1098,6 +1118,40 @@ impl ConsoleState {
             }
             Err(error) => println!("设置开机自启动失败：{error}"),
         }
+    }
+
+    fn apply_auto_avoid(&mut self, arg: Option<String>) {
+        let Some(arg) = arg else {
+            println!(
+                "当前鼠标自动避让：{}（autoAvoid，灵敏度={}；输入 avoid on|off|toggle 或 avoid near|standard|far）",
+                if self.window.auto_avoid_enabled() {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                self.window.avoid_sensitivity().as_str()
+            );
+            return;
+        };
+        let normalized = arg.trim().to_ascii_lowercase();
+        if let Some(sensitivity) = AvoidSensitivity::parse(&normalized) {
+            self.window.set_avoid_sensitivity(sensitivity);
+            self.persist_settings();
+            println!("鼠标自动避让灵敏度已设置为：{}", sensitivity.as_str());
+            return;
+        }
+        let next = match normalized.as_str() {
+            "toggle" => !self.window.auto_avoid_enabled(),
+            "on" | "true" | "1" | "enable" | "yes" => true,
+            "off" | "false" | "0" | "disable" | "no" => false,
+            other => {
+                println!("未知参数：{other}（可用 on / off / toggle / near / standard / far）");
+                return;
+            }
+        };
+        self.window.set_auto_avoid(next);
+        self.persist_settings();
+        println!("鼠标自动避让已{}", if next { "开启" } else { "关闭" });
     }
 
     fn apply_audio_spectrum(&mut self, arg: Option<String>) {
@@ -1625,6 +1679,18 @@ mod tests {
         assert_eq!(
             parse_command("autostart").unwrap(),
             Some(Command::AutoStart(None))
+        );
+        assert_eq!(
+            parse_command("avoid on").unwrap(),
+            Some(Command::AutoAvoid(Some("on".to_string())))
+        );
+        assert_eq!(
+            parse_command("avoid far").unwrap(),
+            Some(Command::AutoAvoid(Some("far".to_string())))
+        );
+        assert_eq!(
+            parse_command("avoid").unwrap(),
+            Some(Command::AutoAvoid(None))
         );
         assert_eq!(parse_command("settings").unwrap(), Some(Command::Settings));
         assert_eq!(parse_command("panel").unwrap(), Some(Command::Settings));

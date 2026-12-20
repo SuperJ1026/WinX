@@ -12,8 +12,9 @@
 //! 2. 没有 SMTC 会话（或仅有其它已暂停会话而网易云正在播放）时，直接由 `cloudmusic.elog`
 //!    回放当前曲目、真实播放时长/位置、暂停状态与封面 URL，必要时合成媒体快照；同时用
 //!    `webdata/file/playingList` 或网易云公开搜索接口匹配歌曲 ID/时长/封面；
-//! 3. 后台线程请求歌词接口（`/api/song/lyric`）与封面图片，解析 `lrc.lyric`（兼容标准 LRC 行与
-//!    网易云返回的 `{"t":毫秒,"c":[{"tx":"..."}]}` JSON 行）与 `tlyric` 格式，绝不阻塞媒体轮询/UI 线程；
+//! 3. 后台线程请求歌词接口（新版 `/api/song/lyric/v1` 优先取 `yrc` 逐字歌词，回退旧版
+//!    `/api/song/lyric` 的 `lrc.lyric`，兼容标准 LRC 行与网易云返回的
+//!    `{"t":毫秒,"c":[{"tx":"..."}]}` JSON 行）与封面图片，绝不阻塞媒体轮询/UI 线程；
 //! 4. 没有 SMTC 控制通道时，使用日志中记录的网易云全局快捷键配置发送播放/暂停/上下首；
 //!    网络/日志不可用时静默失败，不影响其它播放器。
 
@@ -333,16 +334,54 @@ fn search_track(title: &str, artist: &str) -> Option<NeteaseTrack> {
 }
 
 fn parse_lyric_response(json: &Value, duration_ms: u64) -> Option<Lyrics> {
+    let total = (duration_ms > 0).then_some(duration_ms);
+    if let Some(yrc_text) = json
+        .get("yrc")
+        .and_then(|yrc| yrc.get("lyric"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        if let Some(parsed) = lyrics::parse_netease_yrc_text(yrc_text, total) {
+            return Some(parsed);
+        }
+    }
     let text = json.get("lrc")?.get("lyric")?.as_str()?;
     if text.trim().is_empty() {
         return None;
     }
-    lyrics::parse_netease_lrc_text(text, (duration_ms > 0).then_some(duration_ms))
+    lyrics::parse_netease_lrc_text(text, total)
 }
 
 fn fetch_lyrics_for_track(track: &NeteaseTrack) -> Option<Arc<Lyrics>> {
     let client = http_client()?;
     let id = track.id.to_string();
+    // 优先新版歌词接口（含 YRC 逐字歌词）；旧接口作为兼容兜底。
+    let yrc_response = client
+        .get("https://music.163.com/api/song/lyric/v1")
+        .query(&[
+            ("id", id.as_str()),
+            ("cp", "false"),
+            ("lv", "0"),
+            ("kv", "0"),
+            ("tv", "0"),
+            ("rv", "0"),
+            ("yv", "0"),
+            ("ytv", "0"),
+            ("yrv", "0"),
+        ])
+        .header("Referer", REFERER)
+        .send();
+    if let Ok(response) = yrc_response {
+        if response.status().is_success() {
+            if let Ok(text) = response.text() {
+                if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                    if let Some(lyrics) = parse_lyric_response(&json, track.duration_ms) {
+                        return Some(Arc::new(lyrics));
+                    }
+                }
+            }
+        }
+    }
     let response = client
         .get("https://music.163.com/api/song/lyric")
         .query(&[
@@ -712,5 +751,23 @@ mod tests {
         assert_eq!(lyrics.line_at(4_000).unwrap().text, "Hello");
         let empty: Value = serde_json::from_str(r#"{"code":200,"nolyric":true}"#).unwrap();
         assert!(parse_lyric_response(&empty, 0).is_none());
+    }
+
+    #[test]
+    fn prefers_netease_yrc_word_timing_over_lrc() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "code": 200,
+                "yrc": { "lyric": "[1000,2000](1000,500,0)逐(1500,500,0)字" },
+                "lrc": { "lyric": "[00:01.00]逐字\n" }
+            }"#,
+        )
+        .unwrap();
+        let lyrics = parse_lyric_response(&json, 200_000).expect("应优先解析 YRC");
+        assert_eq!(lyrics.total_ms, Some(200_000));
+        assert_eq!(lyrics.lines[0].text, "逐字");
+        assert_eq!(lyrics.lines[0].words.len(), 2);
+        assert_eq!(lyrics.lines[0].words[0].start_ms, 1_000);
+        assert_eq!(lyrics.lines[0].words[1].start_ms, 1_500);
     }
 }

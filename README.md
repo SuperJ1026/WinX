@@ -26,6 +26,7 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
 - **鼠标自动避让（收起态）**：光标靠近胶囊外扩区域时自动向上收缩，只保留顶部约 6 DIP 的极小边界
   （带主题色短条提示），不遮挡顶部被其它窗口占用的区域；只有光标抵达极小边界并继续向上移动时才向下
   恢复正常显示，离开触发区也会恢复；点击极小边界直接展开；展开态与全局快捷键显隐保持原有交互。
+  可在设置面板开关（`autoAvoid`）并选择触发距离灵敏度「近 / 中 / 远」（`avoidSensitivity`）。
 - 展开态 `384×94`（媒体播放时平滑加宽到 `480×94` 以容纳右侧实时频谱）：点击胶囊以双弹簧错频动画展开
   （宽度先拉开、高度稍后跟随、内容缩放淡入），显示大号时间日期或媒体播放控制面板。
 - 歌词胶囊同样显示紧凑真实频谱：灵动岛内歌词模式下，收起态歌词胶囊在歌词文本右侧展示 8 根跳动频谱柱
@@ -71,10 +72,11 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
   按标题/歌手/专辑版本精确匹配；未命中时回退在线搜索与 LRC 接口，并校验版本避免串到 Live/录音室版本；
   支持 VIP 试听片段起点偏移对齐歌词。
 - 网易云音乐适配：SMTC 会话 + 本地 `cloudmusic.elog` 实时状态机双路径（兼容不注册 SMTC 的客户端版本）；
-  本地 `playingList` 优先、在线歌词/封面兜底；解析客户端全局热键并用 `SendInput` 控制播放。
+  本地 `playingList` 优先、在线歌词/封面兜底；歌词优先请求新版 `/api/song/lyric/v1` 的 **YRC 逐字歌词**
+  （兼容绝对/相对时间戳两种写法）并解析为真实词级时间，旧版 LRC 接口作为兜底；解析客户端全局热键并用 `SendInput` 控制播放。
 - 逐字解密动画（约 0.65s）：扫描前端前显示随机符号并交叉淡入真实文字。
-- 逐字/逐词卡拉 OK 高亮：KRC `<offset,duration>` 与 QRC `(start,duration)` 解析为真实词级时间片段，
-  **与解密动画同时进行**：解密过程中已解锁文字立即用封面主题高亮色从左向右染色已唱部分，
+- 逐字/逐词卡拉 OK 高亮：KRC `<offset,duration>`、QRC `(start,duration)` 与网易云 YRC `(start,duration,0)`
+  解析为真实词级时间片段，**与解密动画同时进行**：解密过程中已解锁文字立即用封面主题高亮色从左向右染色已唱部分，
   解锁完成后继续平滑扫过；LRC 等行级歌词按行时间均匀扫描。
   灵动岛内歌词（收起/展开）与独立歌词胶囊统一使用同一套渲染逻辑。
 - 歌词显示位置可切换：
@@ -102,6 +104,7 @@ Windows 顶部原生「灵动岛」桌面应用：**纯 Rust + Win32 + Direct2D/
   - 音频频谱（默认开启；关闭后隐藏媒体面板与歌词胶囊的跳动频谱）
   - 主题模式（跟随系统 / 浅色 / 深色）
   - 开机自动启动（默认关闭；写入当前用户 `HKCU\...\Run` 启动项）
+  - 鼠标自动避让（默认开启；可选「近 / 中 / 远」触发灵敏度）
   - 停靠显示器（跟随鼠标 / 主显示器 / 显示器 2-4）
   - 歌词偏移校准（-5000..5000 ms，50ms 步进）
   - 快捷刷抖音（默认关闭）
@@ -164,6 +167,7 @@ cargo build --release --bin winx
 | 歌词 | `offset [毫秒]` | 查看/设置歌词偏移校准（`offset reset` 归零） |
 | 频谱 | `spectrum [on\|off\|toggle]` | 开关展开媒体面板与歌词胶囊的真实音频频谱（默认开启） |
 | 启动 | `startup [on\|off\|toggle]` | 开关开机自动启动（当前用户启动项） |
+| 避让 | `avoid [on\|off\|toggle\|near\|standard\|far]` | 开关鼠标自动避让 / 选择触发灵敏度 |
 | 快捷抖音 | `douyin [on\|off\|toggle\|open]` | 开关快捷刷抖音 / 打开应用内抖音窗口 |
 | 显示 | `fullscreen [on\|off\|toggle]` | 全屏时自动隐藏避让 |
 | 显示 | `monitor [cursor\|primary\|display2..4]` | 切换停靠显示器 |
@@ -242,7 +246,7 @@ cargo doc -p winx-ui --no-deps --open
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets
-cargo test -p winx           # 104 项单元测试
+cargo test -p winx           # 106 项单元测试
 cargo test -p winx-ui        # 4 项单测 + 4 项文档测试
 cargo doc -p winx-ui --no-deps
 cargo run --example snapshot # 离屏渲染全部预览图到 target/winx-previews
