@@ -37,6 +37,10 @@ use winx_ui::gfx::{Color, Font, Gfx, GlowKind, ImageData, Rect, TextAlign, VAlig
 /// 收起态逻辑尺寸（贴顶紧凑胶囊）。
 pub const COLLAPSED_W: f32 = 144.0;
 pub const COLLAPSED_H: f32 = 34.0;
+/// 鼠标靠近自动向上避让后保留的极小贴顶边界高度（DIP）。
+pub const AVOID_SLIVER_H: f32 = 6.2;
+/// 避让态顶部高亮短条宽度（DIP），提示极小边界的位置。
+const AVOID_HANDLE_W: f32 = 36.0;
 /// 展开态逻辑尺寸（宽而矮的横向胶囊）。
 pub const EXPANDED_W: f32 = 384.0;
 /// 展开媒体态逻辑宽度：比时钟态加宽，在右侧容纳真实音频频谱。
@@ -186,6 +190,8 @@ pub struct UiState {
     expand_w: Spring,
     expand_h: Spring,
     appear: Spring,
+    /// 鼠标自动避让进度（0 = 正常贴顶胶囊，1 = 向上收缩只保留极小边界）。
+    avoid: Spring,
     hover_spring: Spring,
     press_spring: Spring,
     clock: Clock,
@@ -266,6 +272,7 @@ impl UiState {
             expand_w: Spring::new(0.0),
             expand_h: Spring::new(0.0),
             appear: Spring::new(1.0),
+            avoid: Spring::new(0.0),
             hover_spring: Spring::new(0.0),
             press_spring: Spring::new(0.0),
             clock: Clock::now(),
@@ -332,6 +339,9 @@ impl UiState {
         state.expand_w = Spring::new(if expanded { 1.0 } else { 0.0 });
         state.expand_h = Spring::new(if expanded { 1.0 } else { 0.0 });
         state.appear = Spring::new(1.0);
+        if mode.contains("avoided") {
+            state.avoid = Spring::new(1.0);
+        }
         if with_media {
             let artwork = if mode.contains("art") {
                 Some(preview_artwork())
@@ -712,6 +722,7 @@ impl UiState {
     pub fn restart_appear(&mut self) {
         self.appear.snap(0.0);
         self.appear.target = 1.0;
+        self.avoid.snap(0.0);
         self.hover = None;
         self.pressed = None;
     }
@@ -724,6 +735,7 @@ impl UiState {
         self.expand_h.target = if expand { 1.0 } else { 0.0 };
         self.appear.snap(0.0);
         self.appear.target = 1.0;
+        self.avoid.snap(0.0);
         self.hover = None;
         self.pressed = None;
         self.hover_spring.snap(0.0);
@@ -775,6 +787,7 @@ impl UiState {
         self.expand_w.snap(0.0);
         self.expand_h.snap(0.0);
         self.appear.snap(0.0);
+        self.avoid.snap(0.0);
         self.cancel_press();
     }
 
@@ -1024,6 +1037,7 @@ impl UiState {
             self.expand_w.target = 1.0;
             self.expand_h.target = 1.0;
         }
+        self.avoid.target = 0.0;
         self.hover = None;
         self.pressed = None;
     }
@@ -1032,12 +1046,31 @@ impl UiState {
         self.expanded = false;
         self.expand_w.target = 0.0;
         self.expand_h.target = 0.0;
+        self.avoid.target = 0.0;
         self.hover = None;
         self.pressed = None;
         self.hover_progress.snap(0.0);
         self.title_scroll_phase = 0.0;
         self.title_scroll_offset = 0.0;
         self.cancel_drag();
+    }
+
+    /// 设置鼠标自动避让：`true` 向上收缩只保留贴顶极小边界，`false` 正常向下显示。
+    pub fn set_avoided(&mut self, avoided: bool) {
+        self.avoid.target = if avoided { 1.0 } else { 0.0 };
+        if avoided {
+            self.hover = None;
+        }
+    }
+
+    /// 当前避让目标是否为「已收缩」（向上移动判定使用，避免弹簧滞后误判）。
+    pub fn is_avoiding(&self) -> bool {
+        self.avoid.target > 0.5
+    }
+
+    /// 当前避让位移（DIP）：收起态高度与保留边界高度之差乘避让进度。
+    pub fn avoid_shift(&self) -> f32 {
+        self.avoid.value.clamp(0.0, 1.0) * (COLLAPSED_H - AVOID_SLIVER_H)
     }
 
     /// 展开态目标宽度：时钟态 384；媒体态开启频谱时随媒体出现过渡到 480，关闭频谱时保持 384。
@@ -1117,7 +1150,10 @@ impl UiState {
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         let (width, height) = self.window_size();
         let (ox, oy) = self.island_origin();
-        if !Rect::new(ox, oy, width, height).contains(x, y) {
+        let avoid_shift = self.avoid_shift();
+        // 向上避让时只保留贴顶极小边界可命中，其余透明区域穿透给下层窗口。
+        let visible_h = (height - avoid_shift).max(0.0);
+        if !Rect::new(ox, oy, width, visible_h).contains(x, y) {
             return None;
         }
         if self.expanded
@@ -1127,7 +1163,7 @@ impl UiState {
         {
             let rect = self.expanded_rect();
             let local_x = x - ox;
-            let local_y = y - oy;
+            let local_y = y - oy + avoid_shift;
             let (prev, play, next) = Self::media_control_rects(rect.x, rect.y);
             if prev.contains(local_x, local_y) {
                 return Some(Hit::MediaPrev);
@@ -1278,6 +1314,7 @@ impl UiState {
         active |= self.expand_w.step(dt, 520.0, 32.0);
         active |= self.expand_h.step(dt, 330.0, 25.0);
         active |= self.appear.step(dt, 380.0, 26.0);
+        active |= self.avoid.step(dt, 520.0, 36.0);
 
         // 歌词宽度弹簧：收起态按当前行宽度平滑展开/收窄；展开态不可见，直接对齐目标。
         let lyric_target = self.lyric_capsule_width() - COLLAPSED_W;
@@ -1401,8 +1438,12 @@ impl UiState {
     fn visual_size(&self) -> (f32, f32) {
         let (base_w, base_h) = self.window_size();
         let width_progress = self.expansion_width_progress();
+        let avoid = self.avoid.value.clamp(0.0, 1.0);
         let press = self.press_spring.value.clamp(0.0, 1.0);
-        let peek = self.hover_spring.value.clamp(0.0, 1.0) * (1.0 - width_progress) * (1.0 - press);
+        let peek = self.hover_spring.value.clamp(0.0, 1.0)
+            * (1.0 - width_progress)
+            * (1.0 - press)
+            * (1.0 - avoid);
         (
             (base_w + 7.0 * peek - 5.0 * press).max(COLLAPSED_W - 5.5),
             (base_h + 1.6 * peek - 2.2 * press).max(COLLAPSED_H - 2.5),
@@ -1425,12 +1466,20 @@ impl UiState {
             .min(visual_h * 0.5)
             .max(0.0);
 
-        // 顶部贴屏，不可见时从屏幕顶边后方滑入并带轻微回弹。
+        // 顶部贴屏，不可见时从屏幕顶边后方滑入并带轻微回弹；自动避让时继续向上收缩。
+        let avoid = self.avoid.value.clamp(0.0, 1.0);
+        let avoid_shift = avoid * (COLLAPSED_H - AVOID_SLIVER_H);
         let ox = (CANVAS_W - visual_w) * 0.5;
-        let oy = -(1.0 - appear_value) * (visual_h + 30.0);
+        let oy = -(1.0 - appear_value) * (visual_h + 30.0) - avoid_shift;
 
         g.set_transform(1.0, 1.0, ox, oy);
-        self.draw_shadow(g, visual_w, visual_h, radius, appear_alpha);
+        self.draw_shadow(
+            g,
+            visual_w,
+            visual_h,
+            radius,
+            appear_alpha * (1.0 - 0.72 * avoid),
+        );
         self.draw_body(g, visual_w, visual_h, radius, appear_alpha);
         g.push_clip(Rect::new(0.0, 0.0, visual_w, visual_h));
 
@@ -1485,6 +1534,14 @@ impl UiState {
 
         g.pop_clip();
         g.reset_transform();
+
+        // 避让态在贴顶极小边界中央绘制一条主题色短条，提示可继续上移唤出或点击展开。
+        if !self.expanded && avoid > 0.02 {
+            let reveal = smoothstep(0.12, 0.88, avoid);
+            let bar_w = AVOID_HANDLE_W * (0.72 + 0.28 * reveal);
+            let bar = Rect::new(CANVAS_W * 0.5 - bar_w * 0.5, 2.1, bar_w, 2.8);
+            self.fill_accent_rect(g, bar, bar.h * 0.5, appear_alpha * reveal * 0.92);
+        }
     }
 
     fn draw_shadow(&self, g: &Gfx, width: f32, height: f32, radius: f32, alpha: f32) {
@@ -2948,5 +3005,42 @@ mod tests {
         let mut clock = UiState::preview("expanded");
         clock.set_show_audio_spectrum(false);
         assert!((clock.window_size().0 - EXPANDED_W).abs() < 0.01);
+    }
+
+    #[test]
+    fn auto_avoid_retracts_to_tiny_boundary_and_click_expands() {
+        let mut ui = UiState::new();
+        ui.on_show(false);
+        let (width, height) = ui.window_size();
+        assert!((width - COLLAPSED_W).abs() < 0.01);
+        assert!((height - COLLAPSED_H).abs() < 0.01);
+        ui.set_avoided(true);
+        for _ in 0..120 {
+            ui.step(1.0 / 60.0);
+        }
+        assert!(ui.is_avoiding());
+        assert!((ui.avoid_shift() - (COLLAPSED_H - AVOID_SLIVER_H)).abs() < 0.05);
+        // 窗口逻辑尺寸保持不变，只缩小可见/可命中区域为贴顶极小边界。
+        assert!((ui.window_size().1 - COLLAPSED_H).abs() < 0.01);
+        let (ox, _) = ui.island_origin();
+        assert!(ui.contains_point(ox + width * 0.5, AVOID_SLIVER_H - 1.0));
+        assert!(!ui.contains_point(ox + width * 0.5, AVOID_SLIVER_H + 2.0));
+        assert!(!ui.contains_point(ox + width * 0.5, 20.0));
+
+        // 点击贴顶极小边界直接展开灵动岛，并退出避让态。
+        let click_x = ox + width * 0.5;
+        let click_y = AVOID_SLIVER_H * 0.5;
+        assert!(ui.contains_point(click_x, click_y));
+        assert!(ui.mouse_down(click_x, click_y));
+        assert!(ui.mouse_up(click_x, click_y).is_none());
+        assert!(ui.is_expanded());
+        assert!(!ui.is_avoiding());
+        for _ in 0..120 {
+            ui.step(1.0 / 60.0);
+        }
+        assert!(ui.avoid_shift() < 0.05);
+        let (expanded_w, expanded_h) = ui.window_size();
+        assert!((expanded_w - EXPANDED_W).abs() < 0.2);
+        assert!((expanded_h - EXPANDED_H).abs() < 0.2);
     }
 }

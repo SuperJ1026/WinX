@@ -25,7 +25,9 @@ use super::lyrics_overlay::LyricsOverlay;
 use super::media;
 use super::settings_panel::SettingsPanelHost;
 use super::tray::{self, TrayIcon};
-use super::ui::{UiState, CANVAS_H as ISLAND_CANVAS_H, CANVAS_W as ISLAND_CANVAS_W};
+use super::ui::{
+    UiState, AVOID_SLIVER_H, CANVAS_H as ISLAND_CANVAS_H, CANVAS_W as ISLAND_CANVAS_W,
+};
 use crate::settings::{
     LyricsDisplayMode, MonitorChoice, ThemeChoice, LYRIC_OFFSET_MAX_MS, LYRIC_OFFSET_MIN_MS,
 };
@@ -47,6 +49,11 @@ const HOTKEY_TOGGLE_ID: i32 = 0x5758;
 const HOT_ZONE_WIDTH_DIP: f32 = 220.0;
 const HOT_ZONE_HEIGHT_DIP: f32 = 6.0;
 const HOT_ZONE_DWELL_TICKS: u8 = 2;
+/// 鼠标自动避让触发区：收起态胶囊左右外扩 24 DIP、下方外扩 22 DIP。
+const AVOID_TRIGGER_MARGIN_X_DIP: f32 = 24.0;
+const AVOID_TRIGGER_MARGIN_BOTTOM_DIP: f32 = 22.0;
+/// 鼠标进入极小贴顶边界后，累计向上移动达到该距离（DIP）才向下正常显示。
+const AVOID_REVEAL_UP_DIP: f32 = 2.0;
 pub(super) const WM_APP_SHOW: u32 = WM_APP + 1;
 pub(super) const WM_APP_HIDE: u32 = WM_APP + 2;
 const WM_APP_SET_EXPANDED: u32 = WM_APP + 5;
@@ -577,6 +584,111 @@ fn in_top_hot_zone(work: winx_ui::WorkArea, scale: f32, cursor: (i32, i32)) -> b
     dx <= half_width && cursor.1 >= work.top && cursor.1 < work.top + height
 }
 
+/// 自动避让状态机输出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvoidSignal {
+    None,
+    /// 鼠标初次靠近触发区：向上收缩只保留极小边界。
+    Retract,
+    /// 鼠标抵达极小边界且仍在向上移动：向下正常显示。
+    Reveal,
+    /// 鼠标离开触发区：恢复正常显示。
+    Restore,
+}
+
+/// 自动避让光标状态机（纯逻辑，便于单测）。
+#[derive(Default)]
+struct AvoidTracker {
+    last_cursor: Option<(i32, i32)>,
+    in_zone: bool,
+    /// 极小边界内累计的向上移动距离（物理像素，非向上时衰减）。
+    up_travel: f32,
+}
+
+impl AvoidTracker {
+    /// 重新布防：要求下一次先离开触发区再靠近，避免显示/收起/点击后立即误触发。
+    fn reset_armed(&mut self) {
+        self.last_cursor = None;
+        self.in_zone = true;
+        self.up_travel = 0.0;
+    }
+
+    fn step(
+        &mut self,
+        cursor: (i32, i32),
+        in_zone: bool,
+        in_sliver: bool,
+        scale: f32,
+        avoiding: bool,
+    ) -> AvoidSignal {
+        let dy = self
+            .last_cursor
+            .map(|(_, previous_y)| previous_y - cursor.1)
+            .unwrap_or(0);
+        if in_sliver {
+            if dy > 0 {
+                self.up_travel += dy as f32;
+            } else {
+                // 静止或下移：衰减之前的累计量，防止抖动误判为持续向上。
+                self.up_travel = (self.up_travel - scale.max(0.5)).max(0.0);
+            }
+        } else {
+            self.up_travel = 0.0;
+        }
+
+        let threshold = AVOID_REVEAL_UP_DIP * scale.max(0.5);
+        let signal = if avoiding {
+            if in_sliver && self.up_travel >= threshold {
+                self.up_travel = 0.0;
+                self.in_zone = in_zone;
+                self.last_cursor = Some(cursor);
+                return AvoidSignal::Reveal;
+            }
+            if !in_zone {
+                self.up_travel = 0.0;
+                self.in_zone = false;
+                self.last_cursor = Some(cursor);
+                return AvoidSignal::Restore;
+            }
+            AvoidSignal::None
+        } else if in_zone && !self.in_zone {
+            self.up_travel = 0.0;
+            self.in_zone = true;
+            self.last_cursor = Some(cursor);
+            return AvoidSignal::Retract;
+        } else {
+            AvoidSignal::None
+        };
+        self.in_zone = in_zone;
+        self.last_cursor = Some(cursor);
+        signal
+    }
+}
+
+fn cursor_in_avoid_zone(
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    cursor: (i32, i32),
+    scale: f32,
+) -> bool {
+    let x = cursor.0 as f32;
+    let y = cursor.1 as f32;
+    let margin_x = AVOID_TRIGGER_MARGIN_X_DIP * scale;
+    let margin_bottom = AVOID_TRIGGER_MARGIN_BOTTOM_DIP * scale;
+    x >= left - margin_x
+        && x < left + width + margin_x
+        && y >= top
+        && y < top + height + margin_bottom
+}
+
+fn cursor_in_avoid_sliver(left: f32, top: f32, width: f32, cursor: (i32, i32), scale: f32) -> bool {
+    let x = cursor.0 as f32;
+    let y = cursor.1 as f32;
+    x >= left && x < left + width && y >= top && y < top + AVOID_SLIVER_H * scale
+}
+
 struct IslandApp {
     ui: UiState,
     media: Arc<media::MediaController>,
@@ -606,6 +718,8 @@ struct IslandApp {
     hiding: bool,
     last_overlay_monitor: Option<(i32, i32)>,
     last_monitor_choice: MonitorChoice,
+    /// 鼠标自动避让的滚动光标状态（靠近收缩 / 边界上移唤出）。
+    avoid_tracker: AvoidTracker,
 }
 
 impl IslandApp {
@@ -678,6 +792,7 @@ impl IslandApp {
             hiding: false,
             last_overlay_monitor: None,
             last_monitor_choice,
+            avoid_tracker: AvoidTracker::default(),
         }
     }
 
@@ -764,6 +879,7 @@ impl IslandApp {
             }
             env.kill_timer(TIMER_POLL_ID);
             env.kill_timer(TIMER_MEDIA_ID);
+            self.reset_avoid_tracking();
             self.update_audio_capture();
             env.request_animation();
         } else if self.open_flag.load(Ordering::SeqCst) {
@@ -775,6 +891,7 @@ impl IslandApp {
                 }
             }
             self.ui.restart_appear();
+            self.reset_avoid_tracking();
             self.was_lbutton_down = button_down(VK_LBUTTON.0);
             self.update_audio_capture();
             env.request_animation();
@@ -813,11 +930,16 @@ impl IslandApp {
     }
 
     fn update_poll_timer(&mut self, env: &mut WindowEnv) {
-        if self.open_flag.load(Ordering::SeqCst) && self.ui.is_expanded() && !self.auto_hidden {
+        if self.open_flag.load(Ordering::SeqCst) && !self.auto_hidden && !self.hiding {
             env.ensure_timer(TIMER_POLL_ID, 30);
         } else {
             env.kill_timer(TIMER_POLL_ID);
         }
+    }
+
+    fn reset_avoid_tracking(&mut self) {
+        self.ui.set_avoided(false);
+        self.avoid_tracker.reset_armed();
     }
 
     fn update_media_timer(&mut self, env: &mut WindowEnv) {
@@ -919,6 +1041,7 @@ impl IslandApp {
                 }
             }
             self.was_lbutton_down = button_down(VK_LBUTTON.0);
+            self.reset_avoid_tracking();
             env.ensure_timer(TIMER_CLOCK_ID, 1000);
             env.ensure_timer(TIMER_FULLSCREEN_ID, TIMER_FULLSCREEN_INTERVAL);
             env.request_show();
@@ -927,6 +1050,7 @@ impl IslandApp {
             if expand {
                 self.ui.expand();
             }
+            self.reset_avoid_tracking();
             self.apply_monitor_choice(env);
             env.request_animation();
         }
@@ -949,6 +1073,7 @@ impl IslandApp {
         if let Some(overlay) = &self.lyrics_overlay {
             overlay.set_enabled(false);
         }
+        self.reset_avoid_tracking();
         self.update_audio_capture();
         env.kill_timer(TIMER_POLL_ID);
         env.kill_timer(TIMER_MEDIA_ID);
@@ -977,6 +1102,7 @@ impl IslandApp {
     fn finish_hide(&mut self, env: &mut WindowEnv) {
         self.hiding = false;
         self.ui.finish_hide();
+        self.reset_avoid_tracking();
         self.update_island_height();
         env.hide_window();
         // 窗口隐藏后保留一个轻量光标侧写定时器：移到屏幕顶部中央即可无感唤出。
@@ -1035,9 +1161,10 @@ impl IslandApp {
 
     fn collapse_from_poll(&mut self, env: &mut WindowEnv) {
         self.ui.collapse();
+        self.reset_avoid_tracking();
         self.sync_expanded();
         self.update_island_height();
-        env.kill_timer(TIMER_POLL_ID);
+        self.update_poll_timer(env);
         env.request_animation();
     }
 
@@ -1054,6 +1181,7 @@ impl IslandApp {
         } else {
             self.ui.collapse();
         }
+        self.reset_avoid_tracking();
         self.sync_expanded();
         self.update_island_height();
         self.update_poll_timer(env);
@@ -1102,8 +1230,8 @@ impl IslandApp {
         }
     }
 
-    fn poll_interaction(&mut self, env: &mut WindowEnv) {
-        if !self.ui.is_expanded() || !self.open_flag.load(Ordering::SeqCst) {
+    fn poll_pointer(&mut self, env: &mut WindowEnv) {
+        if self.auto_hidden || !self.open_flag.load(Ordering::SeqCst) || self.hiding {
             env.kill_timer(TIMER_POLL_ID);
             return;
         }
@@ -1111,17 +1239,48 @@ impl IslandApp {
         if unsafe { GetCursorPos(&mut cursor) }.is_err() {
             return;
         }
-        let (left, top, width, height) = self.island_screen_rect(env);
-        let inside = (cursor.x as f32) >= left
-            && (cursor.x as f32) < left + width
-            && (cursor.y as f32) >= top
-            && (cursor.y as f32) < top + height;
+        if self.ui.is_expanded() {
+            // 展开态保持原有交互：点击外部 / Esc 收起，不自动避让。
+            let (left, top, width, height) = self.island_screen_rect(env);
+            let inside = (cursor.x as f32) >= left
+                && (cursor.x as f32) < left + width
+                && (cursor.y as f32) >= top
+                && (cursor.y as f32) < top + height;
 
-        let lbutton_down = button_down(VK_LBUTTON.0);
-        let outside_click = lbutton_down && !self.was_lbutton_down && !inside;
-        self.was_lbutton_down = lbutton_down;
-        if outside_click || button_down(VK_ESCAPE.0) {
-            self.collapse_from_poll(env);
+            let lbutton_down = button_down(VK_LBUTTON.0);
+            let outside_click = lbutton_down && !self.was_lbutton_down && !inside;
+            self.was_lbutton_down = lbutton_down;
+            if outside_click || button_down(VK_ESCAPE.0) {
+                self.collapse_from_poll(env);
+            }
+            return;
+        }
+
+        self.was_lbutton_down = button_down(VK_LBUTTON.0);
+        let scale = env.scale();
+        let (left, top, width, height) = self.island_screen_rect(env);
+        let in_zone = cursor_in_avoid_zone(left, top, width, height, (cursor.x, cursor.y), scale);
+        let in_sliver = cursor_in_avoid_sliver(left, top, width, (cursor.x, cursor.y), scale);
+        let signal = self.avoid_tracker.step(
+            (cursor.x, cursor.y),
+            in_zone,
+            in_sliver,
+            scale,
+            self.ui.is_avoiding(),
+        );
+        match signal {
+            AvoidSignal::Retract => {
+                // 初次靠近：向上收缩只保留极小边界，避免遮挡顶部区域/误触。
+                self.ui.pointer_moved(None);
+                self.ui.set_avoided(true);
+                env.request_animation();
+            }
+            AvoidSignal::Reveal | AvoidSignal::Restore => {
+                // 抵达极小边界并继续上移，或离开触发区：向下恢复正常显示。
+                self.ui.set_avoided(false);
+                env.request_animation();
+            }
+            AvoidSignal::None => {}
         }
     }
 }
@@ -1230,6 +1389,7 @@ impl LayeredApp for IslandApp {
         if let Some(command) = self.ui.mouse_up(point.0, point.1) {
             self.media.send(command);
         }
+        self.reset_avoid_tracking();
         self.sync_expanded();
         self.update_island_height();
         self.refresh_media_metrics(env);
@@ -1260,11 +1420,8 @@ impl LayeredApp for IslandApp {
         }
         match id {
             TIMER_POLL_ID => {
-                if !self.auto_hidden
-                    && self.open_flag.load(Ordering::SeqCst)
-                    && self.ui.is_expanded()
-                {
-                    self.poll_interaction(env);
+                if !self.auto_hidden && self.open_flag.load(Ordering::SeqCst) && !self.hiding {
+                    self.poll_pointer(env);
                 } else {
                     env.kill_timer(TIMER_POLL_ID);
                 }
@@ -1457,5 +1614,115 @@ mod tests {
         };
         assert!(in_top_hot_zone(secondary, 1.5, (2880, 45)));
         assert!(!in_top_hot_zone(secondary, 1.5, (2880, 49)));
+    }
+
+    #[test]
+    fn avoid_zone_and_tiny_sliver_geometry() {
+        let (left, top, width, height) = (900.0, 0.0, 144.0, 34.0);
+        // 靠近（左右 24、下方 22 的外扩区域）命中触发区。
+        assert!(cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (888, 40),
+            1.0
+        ));
+        assert!(cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (960, 55),
+            1.0
+        ));
+        assert!(!cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (960, 57),
+            1.0
+        ));
+        assert!(!cursor_in_avoid_zone(
+            left,
+            top,
+            width,
+            height,
+            (875, 20),
+            1.0
+        ));
+        // 极小边界仅覆盖顶部 AVOID_SLIVER_H 高度。
+        assert!(cursor_in_avoid_sliver(left, top, width, (960, 5), 1.0));
+        assert!(!cursor_in_avoid_sliver(left, top, width, (960, 7), 1.0));
+        assert!(!cursor_in_avoid_sliver(left, top, width, (890, 3), 1.0));
+    }
+
+    #[test]
+    fn avoid_tracker_retracts_on_approach_and_only_reveals_on_upward_sliver_push() {
+        let mut tracker = AvoidTracker::default();
+        tracker.reset_armed();
+        // 首次在远处：解除初始布防（避免启动/显示时恰好停在区域内被立刻收起）。
+        assert_eq!(
+            tracker.step((960, 120), false, false, 1.0, false),
+            AvoidSignal::None
+        );
+        // 初次靠近触发区：向上收缩。
+        assert_eq!(
+            tracker.step((960, 50), true, false, 1.0, false),
+            AvoidSignal::Retract
+        );
+        // 到达极小边界且继续向上移动：触发正常显示。
+        assert_eq!(
+            tracker.step((960, 4), true, true, 1.0, true),
+            AvoidSignal::Reveal
+        );
+
+        // 另一种情形：从侧面进入边界后必须继续向上移动才唤出。
+        let mut tracker = AvoidTracker::default();
+        tracker.reset_armed();
+        assert_eq!(
+            tracker.step((800, 5), false, false, 1.0, false),
+            AvoidSignal::None
+        );
+        // 从侧面水平进入极小边界（同 y，无向上位移）：先收缩，不直接唤出。
+        assert_eq!(
+            tracker.step((960, 5), true, true, 1.0, false),
+            AvoidSignal::Retract
+        );
+        // 停在边界：无向上移动，不唤出。
+        assert_eq!(
+            tracker.step((960, 5), true, true, 1.0, true),
+            AvoidSignal::None
+        );
+        // 缓慢上移 1px（未达阈值 2px）：仍不唤出。
+        assert_eq!(
+            tracker.step((960, 4), true, true, 1.0, true),
+            AvoidSignal::None
+        );
+        // 继续上移累计达到阈值：正常向下显示。
+        assert_eq!(
+            tracker.step((960, 3), true, true, 1.0, true),
+            AvoidSignal::Reveal
+        );
+        // 已恢复显示且仍在区域内：不会再次立即收缩。
+        assert_eq!(
+            tracker.step((960, 2), true, true, 1.0, false),
+            AvoidSignal::None
+        );
+        // 离开触发区后再靠近：重新收缩。
+        assert_eq!(
+            tracker.step((960, 100), false, false, 1.0, false),
+            AvoidSignal::None
+        );
+        assert_eq!(
+            tracker.step((960, 50), true, false, 1.0, false),
+            AvoidSignal::Retract
+        );
+        // 收缩状态下离开触发区：恢复正常显示。
+        assert_eq!(
+            tracker.step((960, 100), false, false, 1.0, true),
+            AvoidSignal::Restore
+        );
     }
 }

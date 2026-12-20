@@ -9,6 +9,8 @@ fn main() {
         "collapsed",
         "expanded",
         "media-collapsed",
+        "media-collapsed-avoided",
+        "light-media-collapsed-avoided",
         "media-expanded",
         "media-expanded-art",
         "light-collapsed",
