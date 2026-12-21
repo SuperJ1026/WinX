@@ -1,10 +1,12 @@
 //! 离屏渲染预览：不创建窗口，把灵动岛/Toast 场景交给 winx-ui 画到 WIC 位图并保存 PNG。
 
 use std::path::Path;
+use std::sync::Arc;
 
-use winx_ui::gfx::Color;
+use winx_ui::gfx::{Color, ImageData};
 use winx_ui::render_to_png;
 
+use super::toast_icon::TOAST_ICON_CORNER_RATIO;
 use super::toast_ui::{self, ToastUi, CANVAS_H as TOAST_CANVAS_H, CANVAS_W as TOAST_CANVAS_W};
 use super::ui::{UiState, CANVAS_H, CANVAS_W};
 
@@ -41,6 +43,7 @@ pub fn render_toast_preview_png(path: &Path, scale: f32, light: bool) -> Result<
         let (items, anchor) = toast_ui::preview_items();
         let mut toast = ToastUi::new();
         toast.set_theme(light);
+        toast.set_icon_image(toast_ui::PREVIEW_ICON_SOURCE, preview_icon_image());
         toast.sync_items(items, anchor, TOAST_CANVAS_H, gfx);
         for _ in 0..40 {
             if !toast.step(0.016) {
@@ -54,6 +57,30 @@ pub fn render_toast_preview_png(path: &Path, scale: f32, light: bool) -> Result<
         });
         toast.draw(gfx);
     })
+}
+
+/// 预览用合成图标（暖橙 → 紫渐变圆角磁贴），验证自定义图标绘制路径，不依赖外部文件/网络。
+fn preview_icon_image() -> ImageData {
+    const SIZE: u32 = 32;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let fx = x as f32 / (SIZE - 1) as f32;
+            let fy = y as f32 / (SIZE - 1) as f32;
+            let mix = (fx * 0.55 + fy * 0.45).clamp(0.0, 1.0);
+            let r = 1.0 - mix * 0.42;
+            let g = 0.56 - mix * 0.24;
+            let b = 0.30 + mix * 0.68;
+            let index = ((y * SIZE + x) * 4) as usize;
+            pixels[index] = (b * 255.0).round() as u8;
+            pixels[index + 1] = (g * 255.0).round() as u8;
+            pixels[index + 2] = (r * 255.0).round() as u8;
+            pixels[index + 3] = 255;
+        }
+    }
+    let mut image = ImageData::new(0x7A00_FFFF_FFFF, SIZE, SIZE, Arc::from(pixels));
+    image.round_corners(TOAST_ICON_CORNER_RATIO);
+    image
 }
 
 #[cfg(test)]

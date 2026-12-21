@@ -10,7 +10,10 @@ use crate::theme::Palette;
 use crate::toast_api::{
     WinxToastAction, WinxToastAnchor, WinxToastEvent, WinxToastItem, WinxToastKind,
 };
-use winx_ui::gfx::{Color, Font, Gfx, Rect, TextAlign, VAlign};
+use winx_ui::gfx::{Color, Font, Gfx, ImageData, Rect, TextAlign, VAlign};
+
+/// 离屏预览用的自定义图标源键；预览渲染器会直接注入对应的合成位图，不经过网络/解码。
+pub(crate) const PREVIEW_ICON_SOURCE: &str = "preview:toast-icon";
 
 /// 固定画布逻辑尺寸（宽 400 = 卡片 368 + 两侧 16 投影留白）。
 pub const CANVAS_W: f32 = 400.0;
@@ -204,6 +207,8 @@ pub struct ToastUi {
     light: bool,
     active: Vec<ToastEntry>,
     leaving: Vec<ToastEntry>,
+    /// 已解析的 Toast 自定义图标：通用图片源字符串 -> 预乘 BGRA 位图（由调用方异步填充）。
+    icon_images: HashMap<String, ImageData>,
     pub anchor: WinxToastAnchor,
     pub canvas_h: f32,
     hover: Option<ToastHit>,
@@ -223,6 +228,7 @@ impl ToastUi {
             light: false,
             active: Vec::new(),
             leaving: Vec::new(),
+            icon_images: HashMap::new(),
             anchor: WinxToastAnchor::BottomRight,
             canvas_h: CANVAS_H,
             hover: None,
@@ -239,6 +245,19 @@ impl ToastUi {
 
     pub fn set_theme(&mut self, light: bool) {
         self.light = light;
+    }
+
+    /// 注入一张已解析完成的自定义图标位图；`source` 与 [`WinxToastItem::icon`] 对应。
+    pub fn set_icon_image(&mut self, source: &str, image: ImageData) {
+        let source = source.trim();
+        if !source.is_empty() {
+            self.icon_images.insert(source.to_string(), image);
+        }
+    }
+
+    /// 移除缓存的图标位图（例如上层 LRU 淘汰时）；之后对应条目会回退到 `kind` 默认图标。
+    pub fn remove_icon(&mut self, source: &str) {
+        self.icon_images.remove(source.trim());
     }
 
     fn palette(&self) -> Palette {
@@ -901,15 +920,34 @@ impl ToastUi {
 
         let kind_color = p.kind_color(entry.item.kind);
         let tile = Rect::new(CARD_PAD_X, CARD_PAD_TOP, ICON_TILE, ICON_TILE);
-        g.fill_round_rect(tile, 7.0, kind_color.with_alpha(0.17 * alpha));
-        g.stroke_round_rect(tile, 7.0, kind_color.with_alpha(0.24 * alpha), 1.0);
-        draw_kind_icon(
-            g,
-            entry.item.kind,
-            Rect::new(tile.x + 4.0, tile.y + 4.0, 14.0, 14.0),
-            kind_color.with_alpha(alpha),
-            self.loading_phase,
-        );
+        let custom_icon = entry
+            .item
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .and_then(|source| self.icon_images.get(source));
+        if let Some(image) = custom_icon {
+            // 自定义图标：中性底 + 圆角位图（像素已预裁圆角）覆盖整块磁贴，最后画细描边。
+            g.fill_round_rect(tile, 7.0, p.overlay(0.06).with_alpha(alpha));
+            g.draw_image(image, tile, alpha);
+            g.stroke_round_rect(
+                tile.inset(0.5, 0.5),
+                6.5,
+                p.overlay(0.14).with_alpha(alpha),
+                1.0,
+            );
+        } else {
+            g.fill_round_rect(tile, 7.0, kind_color.with_alpha(0.17 * alpha));
+            g.stroke_round_rect(tile, 7.0, kind_color.with_alpha(0.24 * alpha), 1.0);
+            draw_kind_icon(
+                g,
+                entry.item.kind,
+                Rect::new(tile.x + 4.0, tile.y + 4.0, 14.0, 14.0),
+                kind_color.with_alpha(alpha),
+                self.loading_phase,
+            );
+        }
 
         let text_x = CARD_TEXT_X;
         let text_w = entry.text_width();
@@ -1146,6 +1184,7 @@ pub(crate) fn preview_items() -> (Vec<WinxToastItem>, WinxToastAnchor) {
             kind: WinxToastKind::Success,
             title: "WinX 通知演示".to_string(),
             description: Some("灵动岛与媒体服务已就绪，点击可回传通知动作事件。".to_string()),
+            icon: Some(PREVIEW_ICON_SOURCE.to_string()),
             duration_ms: Some(9000),
             dismissible: true,
             progress: None,
@@ -1160,6 +1199,7 @@ pub(crate) fn preview_items() -> (Vec<WinxToastItem>, WinxToastAnchor) {
             kind: WinxToastKind::Loading,
             title: "正在刷新媒体信息".to_string(),
             description: Some("正在更新当前曲目与歌词…".to_string()),
+            icon: None,
             duration_ms: None,
             dismissible: false,
             progress: Some(0.42),
@@ -1174,6 +1214,7 @@ pub(crate) fn preview_items() -> (Vec<WinxToastItem>, WinxToastAnchor) {
             kind: WinxToastKind::Error,
             title: "连接失败：请检查网络".to_string(),
             description: Some("请检查网络连接后重试，本地设置不会丢失。".to_string()),
+            icon: None,
             duration_ms: None,
             dismissible: true,
             progress: None,
@@ -1188,6 +1229,7 @@ pub(crate) fn preview_items() -> (Vec<WinxToastItem>, WinxToastAnchor) {
             kind: WinxToastKind::Warning,
             title: "系统通知示例".to_string(),
             description: Some("这是一条通知示例，可点击卡片或关闭。".to_string()),
+            icon: None,
             duration_ms: Some(7000),
             dismissible: true,
             progress: None,
@@ -1202,6 +1244,7 @@ pub(crate) fn preview_items() -> (Vec<WinxToastItem>, WinxToastAnchor) {
             kind: WinxToastKind::Info,
             title: "已切换到深色主题".to_string(),
             description: None,
+            icon: None,
             duration_ms: Some(4000),
             dismissible: true,
             progress: None,
@@ -1229,6 +1272,7 @@ mod tests {
             kind,
             title: format!("通知 {id}"),
             description: Some("描述文字".to_string()),
+            icon: None,
             duration_ms,
             dismissible: true,
             progress: None,
@@ -1238,6 +1282,16 @@ mod tests {
             version: 1,
             updated_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn stores_and_removes_custom_icon_images_by_trimmed_source() {
+        let mut ui = ToastUi::new();
+        let image = ImageData::new(1, 2, 2, std::sync::Arc::from([0u8, 0, 255, 255].repeat(4)));
+        ui.set_icon_image("  data:image/png;base64,AAAA  ", image);
+        assert!(ui.icon_images.contains_key("data:image/png;base64,AAAA"));
+        ui.remove_icon(" data:image/png;base64,AAAA ");
+        assert!(ui.icon_images.is_empty());
     }
 
     #[test]

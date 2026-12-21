@@ -14,16 +14,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::Graphics::Imaging::{
-    BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
-    ColorManagementMode, ExifOrientationMode,
-};
+use windows::Graphics::Imaging::BitmapDecoder;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
-use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -32,6 +28,7 @@ use winx_ui::gfx::ImageData;
 use super::accent::{self, CoverAccent};
 use super::app_icon;
 use super::audio::{AudioVisualizer, SPECTRUM_BANDS};
+use super::image_decode;
 use super::kugou_position::{KugouPositionMonitor, KugouPositionSample};
 use super::lyrics::{self, Lyrics};
 use super::netease;
@@ -1012,8 +1009,9 @@ fn make_mock_artwork(style: u8, id: u64) -> ImageData {
             pixels[index + 3] = 255;
         }
     }
-    apply_rounded_corner_mask(&mut pixels, size, ARTWORK_CORNER_RATIO);
-    ImageData::new(id, size, size, Arc::from(pixels))
+    let mut image = ImageData::new(id, size, size, Arc::from(pixels));
+    image.round_corners(ARTWORK_CORNER_RATIO);
+    image
 }
 
 /// 判断 AUMID 是否属于酷狗、网易云音乐、QQ 音乐这三大音乐平台。
@@ -1179,6 +1177,10 @@ fn snapshot_from_session(
     })
 }
 
+fn decode_artwork_bytes(bytes: &[u8], id: u64) -> Option<ImageData> {
+    image_decode::decode_image_bytes(bytes, id, ARTWORK_SIZE, ARTWORK_CORNER_RATIO)
+}
+
 fn load_artwork(
     properties: &GlobalSystemMediaTransportControlsSessionMediaProperties,
     id: u64,
@@ -1186,125 +1188,7 @@ fn load_artwork(
     let thumbnail = properties.Thumbnail().ok()?;
     let stream = thumbnail.OpenReadAsync().ok()?.join().ok()?;
     let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
-    decode_artwork_frame(&decoder, id)
-}
-
-fn decode_artwork_bytes(bytes: &[u8], id: u64) -> Option<ImageData> {
-    let stream = InMemoryRandomAccessStream::new().ok()?;
-    let writer = DataWriter::CreateDataWriter(&stream).ok()?;
-    writer.WriteBytes(bytes).ok()?;
-    writer.StoreAsync().ok()?.join().ok()?;
-    let _ = writer.DetachStream();
-    drop(writer);
-    stream.Seek(0).ok()?;
-    let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
-    decode_artwork_frame(&decoder, id)
-}
-
-fn decode_artwork_frame(decoder: &BitmapDecoder, id: u64) -> Option<ImageData> {
-    let frame = decoder.GetFrameAsync(0).ok()?.join().ok()?;
-    let width = frame.PixelWidth().ok()?;
-    let height = frame.PixelHeight().ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    // 注意：Windows.Graphics.Imaging 的 BitmapTransform 同时设置 Bounds 与
-    // ScaledWidth/ScaledHeight 时，实测缩放不会生效（酷狗 SMTC 的 120×120 PNG 仍返回
-    // 120×120 像素，旧的长度校验因此失败并丢失封面）。这里不设 Bounds：按比例把短边缩放到
-    // ARTWORK_SIZE（长边保持比例），再在 CPU 上居中裁剪为正方形，只需一次解码且不变形。
-    let (scaled_w, scaled_h) = artwork_scaled_dimensions(width, height, ARTWORK_SIZE);
-    let transform = BitmapTransform::new().ok()?;
-    transform.SetScaledWidth(scaled_w).ok()?;
-    transform.SetScaledHeight(scaled_h).ok()?;
-    transform
-        .SetInterpolationMode(BitmapInterpolationMode::Fant)
-        .ok()?;
-    let provider = frame
-        .GetPixelDataTransformedAsync(
-            BitmapPixelFormat::Bgra8,
-            BitmapAlphaMode::Premultiplied,
-            &transform,
-            // 忽略 EXIF 旋转以保证输出像素尺寸与 PixelWidth/PixelHeight 一致；
-            // SMTC 缩略图/网易云 CDN 封面通常已按正确方向生成。
-            ExifOrientationMode::IgnoreExifOrientation,
-            ColorManagementMode::ColorManageToSRgb,
-        )
-        .ok()?
-        .join()
-        .ok()?;
-    let data = provider.DetachPixelData().ok()?;
-    let mut pixels = center_crop_square(&data, scaled_w, scaled_h, ARTWORK_SIZE)?;
-    apply_rounded_corner_mask(&mut pixels, ARTWORK_SIZE, ARTWORK_CORNER_RATIO);
-    Some(ImageData::new(
-        id,
-        ARTWORK_SIZE,
-        ARTWORK_SIZE,
-        Arc::from(pixels),
-    ))
-}
-
-/// 按原始宽高比计算缩放后的像素尺寸：短边恰好为 `target`，长边保持比例且不小于 `target`。
-///
-/// 用 `u64` 中间值避免大尺寸封面乘法溢出；取整误差最多 1px，由后续居中裁剪吸收。
-fn artwork_scaled_dimensions(width: u32, height: u32, target: u32) -> (u32, u32) {
-    let side = width.min(height).max(1) as u64;
-    let target = target.max(1) as u64;
-    let scaled_w = ((width as u64 * target + side / 2) / side).max(target) as u32;
-    let scaled_h = ((height as u64 * target + side / 2) / side).max(target) as u32;
-    (scaled_w, scaled_h)
-}
-
-/// 从预乘 BGRA 图像中居中裁剪出 `target × target` 的正方形像素数据。
-///
-/// 输入尺寸必须不小于 `target`，且 `data` 长度至少为 `width * height * 4`，否则返回 `None`。
-fn center_crop_square(data: &[u8], width: u32, height: u32, target: u32) -> Option<Vec<u8>> {
-    if target == 0 || width < target || height < target {
-        return None;
-    }
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if data.len() < expected {
-        return None;
-    }
-    let (width, height, target) = (width as usize, height as usize, target as usize);
-    let offset_x = (width - target) / 2;
-    let offset_y = (height - target) / 2;
-    let row_bytes = target * 4;
-    let mut pixels = vec![0u8; row_bytes * target];
-    for row in 0..target {
-        let src_start = ((row + offset_y) * width + offset_x) * 4;
-        let dst_start = row * row_bytes;
-        pixels[dst_start..dst_start + row_bytes]
-            .copy_from_slice(&data[src_start..src_start + row_bytes]);
-    }
-    Some(pixels)
-}
-
-/// 给预乘 alpha 的 BGRA 图像应用圆角抗锯齿遮罩（乘所有通道，保持预乘关系）。
-pub(crate) fn apply_rounded_corner_mask(pixels: &mut [u8], size: u32, radius_ratio: f32) {
-    let n = size as f32;
-    let radius = (n * radius_ratio).clamp(0.0, n * 0.5);
-    let half = n * 0.5;
-    let inset = half - radius;
-    for y in 0..size {
-        let py = y as f32 + 0.5;
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let qx = (px - half).abs() - inset;
-            let qy = (py - half).abs() - inset;
-            let outside =
-                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
-            let coverage = (0.5 - outside).clamp(0.0, 1.0);
-            if coverage < 1.0 {
-                let index = ((y * size + x) * 4) as usize;
-                for channel in 0..4 {
-                    pixels[index + channel] =
-                        (pixels[index + channel] as f32 * coverage).round() as u8;
-                }
-            }
-        }
-    }
+    image_decode::decode_image_decoder(&decoder, id, ARTWORK_SIZE, ARTWORK_CORNER_RATIO)
 }
 
 fn netease_hotkey_action(command: MediaCommand, playing: bool) -> Option<NeteaseHotkeyAction> {
@@ -1349,13 +1233,12 @@ mod tests {
 
     #[test]
     fn rounded_mask_clears_corners_and_keeps_center() {
-        let size = 16u32;
-        let mut pixels = vec![255u8; (size * size * 4) as usize];
-        apply_rounded_corner_mask(&mut pixels, size, 16.0 / 58.0);
-        assert_eq!(pixels[0], 0);
-        let center = ((8 * size + 8) * 4) as usize;
-        assert_eq!(pixels[center + 3], 255);
-        assert_eq!(pixels[center], 255);
+        let mut image = ImageData::new(0, 16, 16, Arc::from([255u8; 16 * 16 * 4]));
+        image.round_corners(16.0 / 58.0);
+        assert_eq!(image.pixels[0], 0);
+        let center = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(image.pixels[center + 3], 255);
+        assert_eq!(image.pixels[center], 255);
     }
 
     #[test]
@@ -1469,10 +1352,10 @@ mod tests {
 
     #[test]
     fn artwork_scaling_preserves_aspect_ratio() {
-        assert_eq!(artwork_scaled_dimensions(120, 120, 160), (160, 160));
-        assert_eq!(artwork_scaled_dimensions(1920, 1080, 160), (284, 160));
-        assert_eq!(artwork_scaled_dimensions(1080, 1920, 160), (160, 284));
-        assert_eq!(artwork_scaled_dimensions(64, 64, 160), (160, 160));
+        assert_eq!(image_decode::scaled_dimensions(120, 120, 160), (160, 160));
+        assert_eq!(image_decode::scaled_dimensions(1920, 1080, 160), (284, 160));
+        assert_eq!(image_decode::scaled_dimensions(1080, 1920, 160), (160, 284));
+        assert_eq!(image_decode::scaled_dimensions(64, 64, 160), (160, 160));
     }
 
     #[test]
@@ -1481,22 +1364,22 @@ mod tests {
         let mut data = vec![0u8; 4 * 2 * 4];
         for y in 0..2u8 {
             for x in 0..4u8 {
-                let index = ((y as usize * 4 + x as usize) * 4) as usize;
+                let index = (y as usize * 4 + x as usize) * 4;
                 data[index] = x;
                 data[index + 1] = y;
                 data[index + 2] = 99;
                 data[index + 3] = 255;
             }
         }
-        let cropped = center_crop_square(&data, 4, 2, 2).expect("应裁剪出 2×2");
+        let cropped = image_decode::center_crop_square(&data, 4, 2, 2).expect("应裁剪出 2×2");
         assert_eq!(cropped.len(), 2 * 2 * 4);
         // 居中裁剪应取 x=1,2 两列、y=0,1 两行。
         assert_eq!(&cropped[0..4], &[1, 0, 99, 255]);
         assert_eq!(&cropped[4..8], &[2, 0, 99, 255]);
         assert_eq!(&cropped[8..12], &[1, 1, 99, 255]);
         assert_eq!(&cropped[12..16], &[2, 1, 99, 255]);
-        assert!(center_crop_square(&cropped, 2, 2, 3).is_none());
-        assert!(center_crop_square(&data[..8], 4, 2, 2).is_none());
+        assert!(image_decode::center_crop_square(&cropped, 2, 2, 3).is_none());
+        assert!(image_decode::center_crop_square(&data[..8], 4, 2, 2).is_none());
     }
 
     #[test]

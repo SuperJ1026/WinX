@@ -18,7 +18,8 @@
 //!
 //! - 文字格式（[`Font`]）、纯色画刷、表面/强调色渐变画刷、柔光径向画刷都在 [`Gfx`] 创建时
 //!   一次性建立，绘制热路径不重建 Direct2D 资源。
-//! - [`ImageData`] 以 `id` 为键做单槽位位图缓存：同一张封面/图像连续帧绘制不会重复上传。
+//! - [`ImageData`] 以 `id` 为键做多条目位图缓存（LRU）：同一帧绘制多张封面/头像或连续帧
+//!   重绘同一张图像都不会重复上传。
 //! - [`Gfx::draw_soft_shadow`] 把圆角矩形 SDF 软阴影生成半分辨率 alpha 掩码并缓存为位图，
 //!   避免多层叠加造成色带，同时把动画中随尺寸变化的生成成本控制在低水平。
 //! - [`Gfx::text`] 每个调用会把字符串编码为临时 UTF-16 缓冲；[`Gfx::fill_polygon`] 每次调用
@@ -144,8 +145,8 @@ impl Color {
 /// 预乘 alpha、紧凑排列的 BGRA 位图数据（由 [`Gfx::draw_image`] 缓存为 Direct2D 位图）。
 ///
 /// 字节布局为每像素 4 字节 `[B, G, R, A]`，行优先且无行间填充；RGB 已按 A 预乘。
-/// `id` 用来标识同一张图：一个 [`Gfx`] 只保留最后一个图像的单槽位位图缓存，连续绘制同一
-/// 封面不会重复上传；换图时必须提供不同的 `id` 才会触发重新上传。
+/// `id` 用来标识同一张图：一个 [`Gfx`] 按 `id` 维护多条目的 LRU 位图缓存，同一帧可交替绘制
+/// 多张不同图像；换图时必须提供不同的 `id` 才会触发重新上传。
 #[derive(Clone, Debug)]
 pub struct ImageData {
     /// 图像标识（位图缓存键）；同一图像重绘时保持不变，换图时改变。
@@ -166,6 +167,49 @@ impl ImageData {
             width,
             height,
             pixels,
+        }
+    }
+
+    /// 在像素数据上直接应用抗锯齿圆角 alpha 遮罩（乘所有通道，保持预乘关系）。
+    ///
+    /// `radius_ratio` 为圆角半径相对短边的比例（`0.0..=0.5`）：`0.5` 为胶囊/圆形，常用小圆角
+    /// 如 `0.25`。处理后四角像素的 alpha 与颜色同步衰减，透明区域由目标底层背景透出；适合
+    /// 一次性准备头像/封面等小图，绘制热路径无需额外蒙版或图层。像素长度不足时不做修改。
+    pub fn round_corners(&mut self, radius_ratio: f32) {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if self.width == 0
+            || self.height == 0
+            || expected.is_none_or(|expected| self.pixels.len() < expected)
+        {
+            return;
+        }
+        let pixels = Arc::make_mut(&mut self.pixels);
+        let width = self.width as f32;
+        let height = self.height as f32;
+        let side = width.min(height);
+        let radius = (side * radius_ratio.clamp(0.0, 0.5)).max(0.0);
+        let half_w = width * 0.5;
+        let half_h = height * 0.5;
+        let inset_x = (half_w - radius).max(0.0);
+        let inset_y = (half_h - radius).max(0.0);
+        for y in 0..self.height {
+            let qy = ((y as f32 + 0.5) - half_h).abs() - inset_y;
+            for x in 0..self.width {
+                let qx = ((x as f32 + 0.5) - half_w).abs() - inset_x;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                    + qx.max(qy).min(0.0)
+                    - radius;
+                let coverage = (0.5 - outside).clamp(0.0, 1.0);
+                if coverage < 1.0 {
+                    let index = ((y as usize) * (self.width as usize) + x as usize) * 4;
+                    for channel in 0..4 {
+                        pixels[index + channel] =
+                            (pixels[index + channel] as f32 * coverage).round() as u8;
+                    }
+                }
+            }
         }
     }
 }
@@ -372,6 +416,9 @@ struct CachedImage {
     bitmap: ID2D1Bitmap,
 }
 
+/// 每个 [`Gfx`] 最多缓存的图像位图数量；超出后按最久未使用顺序淘汰。
+const MAX_CACHED_IMAGES: usize = 16;
+
 struct CachedShadow {
     key: u64,
     bitmap: ID2D1Bitmap,
@@ -402,7 +449,7 @@ pub struct Gfx {
     glow_ember: ID2D1RadialGradientBrush,
     custom_accent_grad: RefCell<Option<(u64, ID2D1LinearGradientBrush)>>,
     custom_glow: RefCell<Option<(u64, ID2D1RadialGradientBrush)>>,
-    image_cache: RefCell<Option<CachedImage>>,
+    image_cache: RefCell<Vec<CachedImage>>,
     shadow_cache: RefCell<Vec<CachedShadow>>,
     scale: f32,
 }
@@ -412,7 +459,7 @@ impl Drop for Gfx {
         // 先释放依赖目标的位图缓存/画刷缓存，再释放目标与 DIB/DC。
         self.custom_accent_grad.borrow_mut().take();
         self.custom_glow.borrow_mut().take();
-        self.image_cache.borrow_mut().take();
+        self.image_cache.borrow_mut().clear();
         self.shadow_cache.borrow_mut().clear();
         self.target = None;
         let layer = self.layer.take();
@@ -780,7 +827,7 @@ impl Gfx {
             glow_ember,
             custom_accent_grad: RefCell::new(None),
             custom_glow: RefCell::new(None),
-            image_cache: RefCell::new(None),
+            image_cache: RefCell::new(Vec::new()),
             shadow_cache: RefCell::new(Vec::new()),
             scale,
         })
@@ -1192,19 +1239,22 @@ impl Gfx {
 
     /// 绘制预乘 alpha 的 BGRA 图像，`opacity` 缩放整体不透明度。
     ///
-    /// 单槽位位图缓存：首次绘制或 [`ImageData::id`] 变化时把 `image.pixels` 上传为 Direct2D 位图，
-    /// 之后连续帧直接 `DrawBitmap`（线性插值，把整张位图拉伸进 `rect`）。`width/height` 为 0 或
-    /// 像素长度不足时忽略本次绘制。
+    /// 多条目位图缓存（按 [`ImageData::id`] 索引，最多 16 张，LRU 淘汰）：首次绘制某张图时把
+    /// `image.pixels` 上传为 Direct2D 位图，之后同一帧交替绘制多张图或连续帧重绘都会直接
+    /// `DrawBitmap`（线性插值，把整张位图拉伸进 `rect`）。`width/height` 为 0 或像素长度不足时
+    /// 忽略本次绘制。
     pub fn draw_image(&self, image: &ImageData, rect: Rect, opacity: f32) {
         let expected = (image.width as usize) * (image.height as usize) * 4;
         if image.width == 0 || image.height == 0 || image.pixels.len() < expected {
             return;
         }
-        let need_upload = match self.image_cache.borrow().as_ref() {
-            Some(cached) => cached.id != image.id,
-            None => true,
-        };
-        if need_upload {
+        let mut cache = self.image_cache.borrow_mut();
+        if let Some(index) = cache.iter().position(|cached| cached.id == image.id) {
+            if index + 1 != cache.len() {
+                let cached = cache.remove(index);
+                cache.push(cached);
+            }
+        } else {
             let properties = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1227,7 +1277,10 @@ impl Gfx {
             };
             match result {
                 Ok(bitmap) => {
-                    *self.image_cache.borrow_mut() = Some(CachedImage {
+                    if cache.len() >= MAX_CACHED_IMAGES {
+                        cache.remove(0);
+                    }
+                    cache.push(CachedImage {
                         id: image.id,
                         bitmap,
                     });
@@ -1235,8 +1288,7 @@ impl Gfx {
                 Err(_) => return,
             }
         }
-        let cache = self.image_cache.borrow();
-        let Some(cached) = cache.as_ref() else {
+        let Some(cached) = cache.last() else {
             return;
         };
         let dest = rect.to_d2d();
@@ -1557,7 +1609,7 @@ mod tests {
     #[test]
     fn layered_draws_and_reuses_cached_image() {
         let gfx = Gfx::new_layered(64, 64, 96.0).unwrap();
-        let pixels: Arc<[u8]> = Arc::from(vec![0u8, 0, 255, 255].repeat(4));
+        let pixels: Arc<[u8]> = Arc::from([0u8, 0, 255, 255].repeat(4));
         let image = ImageData::new(7, 2, 2, pixels);
         for _ in 0..2 {
             gfx.begin_draw();
@@ -1567,6 +1619,34 @@ mod tests {
             assert!(gfx.sample_alpha(0, 0).unwrap() < 4);
             assert!(gfx.sample_alpha(32, 32).unwrap() > 180);
         }
+    }
+
+    #[test]
+    fn caches_multiple_images_for_alternating_draws() {
+        let gfx = Gfx::new_layered(96, 64, 96.0).unwrap();
+        let red = ImageData::new(11, 2, 2, Arc::from([0u8, 0, 255, 255].repeat(4)));
+        let green = ImageData::new(12, 2, 2, Arc::from([0u8, 255, 0, 255].repeat(4)));
+        for _ in 0..3 {
+            gfx.begin_draw();
+            gfx.clear(Color::new(0.0, 0.0, 0.0, 0.0));
+            gfx.draw_image(&red, Rect::new(8.0, 8.0, 24.0, 24.0), 1.0);
+            gfx.draw_image(&green, Rect::new(48.0, 8.0, 24.0, 24.0), 1.0);
+            assert!(gfx.end_draw().is_ok());
+        }
+        assert_eq!(gfx.image_cache.borrow().len(), 2, "同一帧两张图应同时缓存");
+        assert!(gfx.sample_alpha(16, 16).unwrap() > 180);
+        assert!(gfx.sample_alpha(56, 16).unwrap() > 180);
+    }
+
+    #[test]
+    fn round_corners_masks_edges_and_keeps_center() {
+        let mut image = ImageData::new(13, 16, 16, Arc::from([255u8; 16 * 16 * 4]));
+        image.round_corners(16.0 / 58.0);
+        assert_eq!(image.pixels[0], 0, "左上角应被透明遮罩");
+        assert_eq!(image.pixels[3], 0);
+        let center = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(image.pixels[center], 255, "中心应保持不透明");
+        assert_eq!(image.pixels[center + 3], 255);
     }
 
     #[test]

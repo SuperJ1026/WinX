@@ -50,6 +50,10 @@ pub struct WinxToastItem {
     pub kind: WinxToastKind,
     pub title: String,
     pub description: Option<String>,
+    /// 可选自定义图标：`data:image/...;base64,...` 或 `http(s)://` 图片地址。
+    ///
+    /// WinX 在后台线程解析、缩放并裁剪为圆角磁贴；加载中或失败时回退到 `kind` 默认图标。
+    pub icon: Option<String>,
     /// None 表示常驻。
     pub duration_ms: Option<u64>,
     pub dismissible: bool,

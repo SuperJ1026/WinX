@@ -4,14 +4,18 @@
 //! ToastApp，同屏最多 3 张、其余排队，支持四种角落锚点、悬停暂停、独立计时、
 //! loading 流光、动作/关闭/整卡点击与排队胶囊清空。
 
+use std::collections::{HashSet, VecDeque};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-use winx_ui::{Gfx, LayeredApp, LayeredWindow, WindowEnv, WindowSpec};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use winx_ui::{Gfx, LayeredApp, LayeredWindow, WindowEnv, WindowInit, WindowSpec};
 
+use super::toast_icon::ToastIconResolver;
 use super::toast_ui::{ToastHit, ToastUi, CANVAS_H, CANVAS_W, MARGIN};
 use crate::toast_api::{WinxToastAnchor, WinxToastEvent, WinxToastItem};
 
@@ -21,6 +25,9 @@ const TIMER_TICK_ID: usize = 10;
 const TIMER_TICK_INTERVAL: u32 = 50;
 const WM_APP_SYNC: u32 = WM_APP + 8;
 const WM_APP_HIDE: u32 = WM_APP + 10;
+const WM_APP_ICON: u32 = WM_APP + 12;
+/// UI 线程为图标源字符串保留的 LRU 上限；数据 URL 通常几 KB，避免长会话无限累积。
+const MAX_RESOLVED_ICON_SOURCES: usize = 48;
 
 type ToastCallback = Arc<dyn Fn(WinxToastEvent) + Send + Sync + 'static>;
 
@@ -90,11 +97,9 @@ impl WinxToastController {
         });
 
         let thread_shared = Arc::clone(&shared);
-        let window = match LayeredWindow::spawn(
-            "winx-toast-ui",
-            toast_window_spec(),
-            move |_init| -> Result<ToastApp, String> { Ok(ToastApp::new(thread_shared)) },
-        ) {
+        let window = match LayeredWindow::spawn("winx-toast-ui", toast_window_spec(), move |init| {
+            ToastApp::new(thread_shared, &init)
+        }) {
             Ok(window) => window,
             Err(error) => {
                 shared.stop_events();
@@ -179,6 +184,12 @@ struct ToastApp {
     pressed: Option<ToastHit>,
     applied_revision: u64,
     theme_version: u64,
+    /// 自定义 Toast 图标的异步解析器（独立 MTA 线程，不阻塞 UI 线程）。
+    icons: ToastIconResolver,
+    /// 已提交解析的图标源（含解析中/失败/已缓存），避免重复请求。
+    icon_sources: HashSet<String>,
+    /// 图标源 LRU 顺序：超出上限时从最旧开始移除缓存并允许重新请求。
+    icon_order: VecDeque<String>,
 }
 
 struct AdvanceOutcome {
@@ -187,15 +198,65 @@ struct AdvanceOutcome {
 }
 
 impl ToastApp {
-    fn new(shared: Arc<ToastShared>) -> Self {
+    fn new(shared: Arc<ToastShared>, init: &WindowInit) -> Result<Self, String> {
         let mut ui = ToastUi::new();
         ui.set_theme(crate::theme::is_light());
-        Self {
+        let hwnd = init.hwnd;
+        let icons = ToastIconResolver::start(move || unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut c_void)),
+                WM_APP_ICON,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        })?;
+        Ok(Self {
             ui,
             shared,
             pressed: None,
             applied_revision: 0,
             theme_version: crate::theme::theme_version(),
+            icons,
+            icon_sources: HashSet::new(),
+            icon_order: VecDeque::new(),
+        })
+    }
+
+    /// 为当前列表里出现的自定义图标源提交后台解析请求；已请求过的源直接复用。
+    fn request_icons(&mut self, items: &[WinxToastItem]) {
+        for source in items.iter().filter_map(|item| item.icon.as_deref()) {
+            let source = source.trim();
+            if source.is_empty() || self.icon_sources.contains(source) {
+                continue;
+            }
+            while self.icon_order.len() >= MAX_RESOLVED_ICON_SOURCES {
+                let Some(old) = self.icon_order.pop_front() else {
+                    break;
+                };
+                self.icon_sources.remove(&old);
+                self.ui.remove_icon(&old);
+            }
+            if self.icons.request(source.to_string()) {
+                self.icon_sources.insert(source.to_string());
+                self.icon_order.push_back(source.to_string());
+            }
+        }
+    }
+
+    /// 把后台解析完成的图标位图交给 UI；一旦有新图像到达立即请求重绘。
+    fn apply_icon_results(&mut self, env: &mut WindowEnv) {
+        let mut changed = false;
+        for result in self.icons.drain() {
+            if let Some(image) = result.image {
+                self.ui.set_icon_image(&result.source, image);
+                changed = true;
+            }
+        }
+        if changed && self.ui.has_entries() {
+            if !env.is_visible() {
+                env.request_show();
+            }
+            env.request_animation();
         }
     }
 
@@ -238,6 +299,7 @@ impl ToastApp {
             }
             (model.items.clone(), model.anchor, model.revision)
         };
+        self.request_icons(&items);
         self.apply_model(env, items, anchor, revision);
     }
 
@@ -429,6 +491,10 @@ impl LayeredApp for ToastApp {
                 if env.is_visible() {
                     self.hide_now(env);
                 }
+                Some(0)
+            }
+            WM_APP_ICON => {
+                self.apply_icon_results(env);
                 Some(0)
             }
             _ => None,

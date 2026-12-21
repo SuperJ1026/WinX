@@ -14,6 +14,8 @@ mod douyin_window;
 #[cfg(target_os = "windows")]
 mod icons;
 #[cfg(target_os = "windows")]
+mod image_decode;
+#[cfg(target_os = "windows")]
 mod instance;
 #[cfg(target_os = "windows")]
 mod kugou_position;
@@ -39,6 +41,8 @@ mod settings_panel;
 mod snapshot;
 #[cfg(target_os = "windows")]
 mod toast;
+#[cfg(target_os = "windows")]
+mod toast_icon;
 #[cfg(target_os = "windows")]
 mod toast_ui;
 #[cfg(target_os = "windows")]

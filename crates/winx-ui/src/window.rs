@@ -216,7 +216,7 @@ pub trait LayeredApp: Send + 'static {
     /// `UpdateLayeredWindow` 合成上屏。
     ///
     /// 绘制热路径应避免重建资源：文字测量、布局计算等放在数据/尺寸变化时缓存；静态图像走
-    /// [`Gfx::draw_image`] 单槽位缓存，阴影走 [`Gfx::draw_soft_shadow`] 位图缓存。`draw` 里也
+    /// [`Gfx::draw_image`] 多条目位图缓存，阴影走 [`Gfx::draw_soft_shadow`] 位图缓存。`draw` 里也
     /// 无法修改状态——需要动画的状态在 [`LayeredApp::frame`] 或输入/定时器回调里推进。
     fn draw(&self, gfx: &Gfx);
 

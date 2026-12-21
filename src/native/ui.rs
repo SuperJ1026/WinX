@@ -2267,8 +2267,9 @@ fn preview_artwork() -> ImageData {
             pixels[index + 3] = 255;
         }
     }
-    super::media::apply_rounded_corner_mask(&mut pixels, size, 16.0 / 58.0);
-    ImageData::new(0x7072_6576, size, size, Arc::from(pixels))
+    let mut image = ImageData::new(0x7072_6576, size, size, Arc::from(pixels));
+    image.round_corners(16.0 / 58.0);
+    image
 }
 
 /// 按显示宽度粗估截断文本：中文字符宽 1 单位，ASCII/空白约 0.56/0.4 单位。

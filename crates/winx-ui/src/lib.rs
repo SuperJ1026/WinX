@@ -24,7 +24,7 @@
 //!    处理积压消息 → [`LayeredApp::frame`] 步进状态 → 重绘 → `DwmFlush` 对齐刷新。
 //!    [`LayeredApp::frame`] 返回 `false` 后渲染最后一帧并回到阻塞消息循环。
 //! 4. **预建资源与缓存**：[`Gfx`] 在创建时一次性建立文字格式、纯色/渐变/柔光画刷；
-//!    绘制热路径不重建 Direct2D 资源。[`ImageData`] 使用单槽位位图缓存（按 `id` 失效），
+//!    绘制热路径不重建 Direct2D 资源。[`ImageData`] 使用多条目位图缓存（按 `id` 命中、LRU 淘汰），
 //!    [`Gfx::draw_soft_shadow`] 使用 SDF 半分辨率 alpha 掩码位图缓存，避免多层阴影色带。
 //! 5. **静态分发**：运行时通过泛型 `LayeredApp` 静态调用回调，不装箱、不做 trait object
 //!    动态分发；消息与帧循环数据结构固定，绑定层只做坐标换算。
