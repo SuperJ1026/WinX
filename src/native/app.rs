@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 
-use winx_ui::{cursor_monitor_info, Gfx, LayeredApp, LayeredWindow, WindowEnv, WindowSpec};
+use winx_ui::{Gfx, LayeredApp, LayeredWindow, WindowEnv, WindowSpec};
 
 use super::display;
 use super::lyrics_overlay::LyricsOverlay;
@@ -42,14 +42,7 @@ const TIMER_MEDIA_ID: usize = 4;
 const TIMER_MEDIA_INTERVAL: u32 = 33;
 const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FULLSCREEN_INTERVAL: u32 = 500;
-/// 隐藏后仅用于检测屏幕顶部中央“热区”悬停唤出的轻量定时器。
-const TIMER_REVEAL_ID: usize = 6;
-const TIMER_REVEAL_INTERVAL: u32 = 90;
 const HOTKEY_TOGGLE_ID: i32 = 0x5758;
-/// 顶部中央热区：宽 220 DIP、高 6 DIP，连续命中 2 次（约 180ms）后唤出。
-const HOT_ZONE_WIDTH_DIP: f32 = 220.0;
-const HOT_ZONE_HEIGHT_DIP: f32 = 6.0;
-const HOT_ZONE_DWELL_TICKS: u8 = 2;
 /// 鼠标进入极小贴顶边界后，累计向上移动达到该距离（DIP）才向下正常显示。
 const AVOID_REVEAL_UP_DIP: f32 = 2.0;
 pub(super) const WM_APP_SHOW: u32 = WM_APP + 1;
@@ -616,16 +609,6 @@ fn unregister_toggle_hotkey(hwnd: isize) {
     }
 }
 
-/// 判断光标是否位于指定显示器工作区顶部中央的隐形热区内。
-fn in_top_hot_zone(work: winx_ui::WorkArea, scale: f32, cursor: (i32, i32)) -> bool {
-    let work_w = (work.right - work.left).max(1);
-    let center_x = work.left + work_w / 2;
-    let half_width = ((HOT_ZONE_WIDTH_DIP * scale * 0.5).round() as i32).max(1);
-    let height = ((HOT_ZONE_HEIGHT_DIP * scale).round() as i32).max(4);
-    let dx = (cursor.0 - center_x).abs();
-    dx <= half_width && cursor.1 >= work.top && cursor.1 < work.top + height
-}
-
 /// 自动避让状态机输出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AvoidSignal {
@@ -753,8 +736,6 @@ struct IslandApp {
     hwnd: isize,
     standalone: bool,
     hotkey_registered: bool,
-    /// 光标在顶部热区连续命中的定时器次数（用于防误触）。
-    reveal_hits: u8,
     was_lbutton_down: bool,
     theme_version: u64,
     /// 全屏应用覆盖时暂时隐藏绘制（窗口保留透明帧，定时器继续探测退出全屏）。
@@ -834,7 +815,6 @@ impl IslandApp {
             hwnd,
             standalone,
             hotkey_registered,
-            reveal_hits: 0,
             was_lbutton_down: false,
             theme_version: crate::theme::theme_version(),
             auto_hidden: false,
@@ -1057,8 +1037,6 @@ impl IslandApp {
         let mode = self.lyrics_mode();
         self.ui.set_lyrics_display_mode(mode);
         self.sync_lyric_offset(env);
-        self.reveal_hits = 0;
-        env.kill_timer(TIMER_REVEAL_ID);
         let was_hiding = self.hiding;
         let was_hidden = !env.is_visible() || was_hiding;
         self.hiding = false;
@@ -1118,7 +1096,6 @@ impl IslandApp {
         self.open_flag.store(false, Ordering::SeqCst);
         self.expanded_flag.store(false, Ordering::SeqCst);
         self.auto_hidden = false;
-        self.reveal_hits = 0;
         if let Some(overlay) = &self.lyrics_overlay {
             overlay.set_enabled(false);
         }
@@ -1128,7 +1105,6 @@ impl IslandApp {
         env.kill_timer(TIMER_MEDIA_ID);
         env.kill_timer(TIMER_CLOCK_ID);
         env.kill_timer(TIMER_FULLSCREEN_ID);
-        env.kill_timer(TIMER_REVEAL_ID);
         if let Some(tray) = &self.tray {
             tray.set_visible(false);
         }
@@ -1137,7 +1113,6 @@ impl IslandApp {
             self.hiding = false;
             self.ui.finish_hide();
             self.update_island_height();
-            env.ensure_timer(TIMER_REVEAL_ID, TIMER_REVEAL_INTERVAL);
             return;
         }
         if self.hiding {
@@ -1154,8 +1129,6 @@ impl IslandApp {
         self.reset_avoid_tracking();
         self.update_island_height();
         env.hide_window();
-        // 窗口隐藏后保留一个轻量光标侧写定时器：移到屏幕顶部中央即可无感唤出。
-        env.ensure_timer(TIMER_REVEAL_ID, TIMER_REVEAL_INTERVAL);
         self.settings_panel.refresh();
     }
 
@@ -1165,18 +1138,6 @@ impl IslandApp {
         } else {
             self.show(env, false);
         }
-    }
-
-    /// 光标是否位于当前灵动岛目标显示器的顶部中央隐形热区。
-    fn cursor_in_hot_zone(&self, env: &WindowEnv, cursor: POINT) -> bool {
-        let (work, scale) = match self.monitor_choice() {
-            MonitorChoice::Cursor => {
-                let (work, dpi) = cursor_monitor_info();
-                (work, (dpi / 96.0).max(0.5))
-            }
-            _ => (env.work(), env.scale()),
-        };
-        in_top_hot_zone(work, scale, (cursor.x, cursor.y))
     }
 
     fn open_island_menu(&mut self, env: &mut WindowEnv) {
@@ -1252,31 +1213,6 @@ impl IslandApp {
         let (island_w, island_h) = self.ui.window_size();
         let left = x as f32 + (ISLAND_CANVAS_W - island_w) * 0.5 * scale;
         (left, top as f32, island_w * scale, island_h * scale)
-    }
-
-    /// 隐藏状态下轮询顶部中央隐形热区：停留约 180ms 且前台不是全屏应用时滑入显示。
-    fn poll_hidden_reveal(&mut self, env: &mut WindowEnv) {
-        if env.is_visible() || self.open_flag.load(Ordering::SeqCst) || self.hiding {
-            self.reveal_hits = 0;
-            env.kill_timer(TIMER_REVEAL_ID);
-            return;
-        }
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
-            self.reveal_hits = 0;
-            return;
-        }
-        let muted_fullscreen =
-            self.hide_on_fullscreen.load(Ordering::SeqCst) && display::foreground_is_fullscreen();
-        if !muted_fullscreen && self.cursor_in_hot_zone(env, cursor) {
-            self.reveal_hits = self.reveal_hits.saturating_add(1);
-            if self.reveal_hits >= HOT_ZONE_DWELL_TICKS {
-                self.reveal_hits = 0;
-                self.show(env, false);
-            }
-        } else {
-            self.reveal_hits = 0;
-        }
     }
 
     fn poll_pointer(&mut self, env: &mut WindowEnv) {
@@ -1528,7 +1464,6 @@ impl LayeredApp for IslandApp {
                     env.kill_timer(TIMER_FULLSCREEN_ID);
                 }
             }
-            TIMER_REVEAL_ID => self.poll_hidden_reveal(env),
             _ => {}
         }
     }
@@ -1646,7 +1581,6 @@ impl LayeredApp for IslandApp {
         self.open_flag.store(false, Ordering::SeqCst);
         self.auto_hidden = false;
         self.hiding = false;
-        self.reveal_hits = 0;
         if self.hotkey_registered {
             self.hotkey_registered = false;
             unregister_toggle_hotkey(self.hwnd);
@@ -1658,30 +1592,6 @@ impl LayeredApp for IslandApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winx_ui::WorkArea;
-
-    #[test]
-    fn top_hot_zone_matches_center_edge_only() {
-        let primary = WorkArea {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        assert!(in_top_hot_zone(primary, 1.0, (960, 0)));
-        assert!(in_top_hot_zone(primary, 1.0, (850, 5)));
-        assert!(!in_top_hot_zone(primary, 1.0, (849, 0)));
-        assert!(!in_top_hot_zone(primary, 1.0, (960, 6)));
-
-        let secondary = WorkArea {
-            left: 1920,
-            top: 40,
-            right: 3840,
-            bottom: 1080,
-        };
-        assert!(in_top_hot_zone(secondary, 1.5, (2880, 45)));
-        assert!(!in_top_hot_zone(secondary, 1.5, (2880, 49)));
-    }
 
     #[test]
     fn avoid_zone_and_tiny_sliver_geometry() {

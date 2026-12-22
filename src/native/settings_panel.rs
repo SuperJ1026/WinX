@@ -1222,7 +1222,7 @@ fn draw_panel(gfx: &Gfx, view: &PanelView<'_>) {
     } else {
         gfx.fill_round_rect(Rect::new(36.0, 625.0, 6.0, 6.0), 3.0, accent);
         gfx.text(
-            "显隐：Ctrl+Alt+Q / 顶部中央悬停唤出 · 右键打开设置",
+            "显隐：Ctrl+Alt+Q · 右键打开设置",
             Font::Caption,
             Rect::new(48.0, 620.0, 416.0, 14.0),
             palette.text_secondary,
