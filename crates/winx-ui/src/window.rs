@@ -35,6 +35,7 @@
 //!   捕获丢失或主动释放时回调 [`LayeredApp::on_capture_changed`]。
 //! - 右键通过 [`LayeredApp::on_right_click`] 回调（`WM_RBUTTONUP`），不会弹出系统上下文菜单。
 //! - 鼠标离开窗口时回调 [`LayeredApp::on_mouse_leave`]。
+//! - 鼠标滚轮通过 `WM_MOUSEWHEEL` 回调 [`LayeredApp::on_mouse_wheel`]（屏幕坐标换算为画布 DIP）。
 //!
 //! # DPI 与多显示器
 //!
@@ -255,6 +256,13 @@ pub trait LayeredApp: Send + 'static {
     /// 用于清除悬停/按压状态；窗口隐藏时也应取消悬停视觉效果。
     fn on_mouse_leave(&mut self, env: &mut WindowEnv) {
         let _ = env;
+    }
+
+    /// 鼠标滚轮滚动（`WM_MOUSEWHEEL`，仅窗口可见时调用）。
+    ///
+    /// `point` 为光标在画布 DIP 坐标；`delta` 为原始滚轮增量（每格 ±120，正值向上/远离用户）。
+    fn on_mouse_wheel(&mut self, env: &mut WindowEnv, point: (f32, f32), delta: i32) {
+        let _ = (env, point, delta);
     }
 
     /// 鼠标左键按下（`WM_LBUTTONDOWN`，仅窗口可见时调用）。
@@ -1073,6 +1081,23 @@ unsafe extern "system" fn wnd_proc<A: LayeredApp>(
                 if host.env.visible {
                     let WindowHost { app, env } = host;
                     app.on_mouse_leave(env);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if let Some(host) = context::<A>(hwnd) {
+                if host.env.visible {
+                    // WM_MOUSEWHEEL 的 lParam 是屏幕坐标，先换算到窗口客户区再转画布 DIP。
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut point = POINT { x, y };
+                    let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+                    let scale = host.env.scale();
+                    let canvas_point = (point.x as f32 / scale, point.y as f32 / scale);
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let WindowHost { app, env } = host;
+                    app.on_mouse_wheel(env, canvas_point, delta);
                 }
             }
             LRESULT(0)

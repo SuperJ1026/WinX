@@ -1,21 +1,84 @@
 //! 离屏渲染预览：不创建窗口，把灵动岛/Toast 场景交给 winx-ui 画到 WIC 位图并保存 PNG。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use winx_ui::gfx::{Color, ImageData};
 use winx_ui::render_to_png;
 
-use super::toast_icon::TOAST_ICON_CORNER_RATIO;
-use super::toast_ui::{self, ToastUi, CANVAS_H as TOAST_CANVAS_H, CANVAS_W as TOAST_CANVAS_W};
+use super::toast::icon::TOAST_ICON_CORNER_RATIO;
+use super::toast::ui::{
+    self as toast_ui, ToastUi, CANVAS_H as TOAST_CANVAS_H, CANVAS_W as TOAST_CANVAS_W,
+};
 use super::ui::{UiState, CANVAS_H, CANVAS_W};
+
+/// 全部离屏预览场景（模式名；输出文件名由 [`preview_file_name`] 统一推导）。
+const PREVIEW_MODES: &[&str] = &[
+    "collapsed",
+    "expanded",
+    "media-collapsed",
+    "media-collapsed-avoided",
+    "light-media-collapsed-avoided",
+    "media-expanded",
+    "media-expanded-muted",
+    "media-expanded-art",
+    "media-expanded-live",
+    "light-collapsed",
+    "light-expanded",
+    "light-media-expanded",
+    "light-media-expanded-art",
+    "light-media-expanded-live",
+    "toast",
+    "toast-light",
+    "settings",
+    "settings-light",
+    "lyrics",
+    "lyrics-decrypt",
+    "lyrics-light",
+    "lyrics-hover",
+    "media-collapsed-lyrics",
+    "media-collapsed-lyrics-decrypt",
+    "media-expanded-lyrics",
+    "light-media-collapsed-lyrics",
+    "light-media-expanded-lyrics",
+    "media-collapsed-lyrics-long",
+    "light-media-expanded-lyrics-long",
+    "media-collapsed-lyrics-art",
+    "media-expanded-lyrics-art",
+    "light-media-expanded-lyrics-art",
+    "media-collapsed-source-icon",
+    "light-media-expanded-source-icon",
+];
+
+fn preview_file_name(mode: &str) -> String {
+    match mode {
+        "toast" => "winx-toast.png".to_string(),
+        "toast-light" => "winx-toast-light.png".to_string(),
+        "settings" => "winx-settings.png".to_string(),
+        "settings-light" => "winx-settings-light.png".to_string(),
+        mode if mode.starts_with("lyrics") => format!("winx-{mode}.png"),
+        _ => format!("winx-island-{mode}.png"),
+    }
+}
+
+/// 批量离屏渲染全部预览 PNG 到 `dir`（自动创建目录），返回生成的文件路径。
+pub fn render_all_previews(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("创建预览目录失败：{error}"))?;
+    let mut outputs = Vec::with_capacity(PREVIEW_MODES.len());
+    for mode in PREVIEW_MODES {
+        let path = dir.join(preview_file_name(mode));
+        super::render_preview_png(&path, mode, 2.0)?;
+        outputs.push(path);
+    }
+    Ok(outputs)
+}
 
 pub fn render_preview_png(path: &Path, mode: &str, scale: f32) -> Result<(), String> {
     if matches!(
         mode,
         "lyrics" | "lyrics-light" | "lyrics-decrypt" | "lyrics-hover"
     ) {
-        return super::lyrics_overlay::render_preview_png(path, scale, mode);
+        return super::lyrics::overlay::render_preview_png(path, scale, mode);
     }
     let scale = scale.clamp(0.75, 3.0);
     let pixel_width = (CANVAS_W * scale).round().max(1.0) as u32;

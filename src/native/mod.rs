@@ -1,61 +1,41 @@
 #[cfg(target_os = "windows")]
-mod accent;
-#[cfg(target_os = "windows")]
 mod app;
-#[cfg(target_os = "windows")]
-mod app_icon;
-#[cfg(target_os = "windows")]
-mod audio;
-mod autostart;
-#[cfg(target_os = "windows")]
-mod display;
-#[cfg(target_os = "windows")]
-mod douyin_window;
-#[cfg(target_os = "windows")]
-mod icons;
-#[cfg(target_os = "windows")]
-mod image_decode;
-#[cfg(target_os = "windows")]
-mod instance;
-#[cfg(target_os = "windows")]
-mod kugou_position;
-#[cfg(target_os = "windows")]
-mod lyric_anim;
 #[cfg(target_os = "windows")]
 mod lyrics;
 #[cfg(target_os = "windows")]
-mod lyrics_overlay;
-#[cfg(target_os = "windows")]
 mod media;
 #[cfg(target_os = "windows")]
-mod netease;
-#[cfg(target_os = "windows")]
-mod netease_elog;
-#[cfg(target_os = "windows")]
-mod qq_qrc;
-#[cfg(target_os = "windows")]
-mod qqmusic;
+mod platform;
 #[cfg(target_os = "windows")]
 mod settings_panel;
 #[cfg(target_os = "windows")]
 mod snapshot;
 #[cfg(target_os = "windows")]
+mod support;
+#[cfg(target_os = "windows")]
 mod toast;
 #[cfg(target_os = "windows")]
-mod toast_icon;
-#[cfg(target_os = "windows")]
-mod toast_ui;
-#[cfg(target_os = "windows")]
-mod tray;
-#[cfg(target_os = "windows")]
 mod ui;
+
+/// 当前音乐播放应用在系统音量合成器中的独立音量状态（0..=100 百分比 + 静音标记）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolumeState {
+    /// 当前媒体应用是否存在可调节的音频会话。
+    pub available: bool,
+    /// 当前音乐应用的会话主音量百分比 0..=100。
+    pub percent: u8,
+    /// 是否静音。
+    pub muted: bool,
+}
 
 #[cfg(target_os = "windows")]
 pub use app::NativeWindow;
 #[cfg(target_os = "windows")]
-pub use douyin_window::{open_quick_douyin_window, set_webview_data_dir};
-#[cfg(target_os = "windows")]
 pub use media::MediaCommand;
+#[cfg(target_os = "windows")]
+pub use platform::douyin_window::{open_quick_douyin_window, set_webview_data_dir};
+#[cfg(target_os = "windows")]
+pub use snapshot::render_all_previews;
 #[cfg(target_os = "windows")]
 pub use toast::WinxToastController;
 
@@ -63,7 +43,7 @@ pub use toast::WinxToastController;
 pub fn acquire_single_instance() -> bool {
     #[cfg(target_os = "windows")]
     {
-        instance::acquire_single_instance()
+        platform::instance::acquire_single_instance()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -108,6 +88,22 @@ impl NativeWindow {
     }
 
     pub fn is_open(&self) -> bool {
+        false
+    }
+
+    pub fn volume_state(&self) -> VolumeState {
+        VolumeState::default()
+    }
+
+    pub fn set_volume_percent(&self, _percent: u8) -> bool {
+        false
+    }
+
+    pub fn adjust_volume(&self, _delta: i16) -> bool {
+        false
+    }
+
+    pub fn toggle_mute(&self) -> bool {
         false
     }
 

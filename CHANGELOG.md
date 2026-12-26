@@ -1,5 +1,17 @@
 # Changelog
 
+## 未发布
+
+- 音乐应用音量调节：展开媒体面板新增静音按钮、可拖动音量条（0–100%）与百分比/「静音」显示；鼠标滚轮在展开媒体面板上每格 ±2% 调节并高亮；按 SMTC 来源应用匹配进程，通过 Core Audio 会话 `ISimpleAudioVolume` 只调节当前音乐播放应用的音量合成器独立音量/静音（不改系统总音量），外部变化自动同步
+- 酷狗封面修复：SMTC 缩略图改为按内容指纹持续检测延迟更新、缺失不再 4 次后永久放弃；新增酷狗本地 `ImagesCache/AlbumImg`（480px）封面缓存与在线搜索封面回退，避免默认占位图长期不更新
+- `winx-ui` 新增 `LayeredApp::on_mouse_wheel` 与 `WM_MOUSEWHEEL` 分发（屏幕坐标转画布 DIP）
+- 调试控制台新增 `volume [0-100|+N|-N|up|down|mute]` 命令，`status` 显示当前音乐应用音量
+- **WinX 插件**：新增 `get_volume` / `set_volume` / `toggle_mute` 命令与 `WinxPage` 音乐应用音量滑块/静音控制
+- 抖音网页端媒体支持：外部浏览器（Edge/Chrome/Firefox 等）播放抖音时通过 UI Automation 被动读取可见页面 URL/标题、推荐流当前视频 `aweme_id` 与播放条时间标签，后台抓取抖音分享页/直播页 SSR 元数据：视频标题/作者/封面（多 CDN 候选回退、失败退避重试）与直播信息（直播间标题、主播、在线人数、开播状态，15s 刷新）；无视频 ID 的推荐流直播卡片/无话题视频用可见标题、作者、时间与作者公开头像兜底（排除页脚版权等无关文本）；无时间轴时用采样锚点 + 外推时钟推进进度
+- 快捷刷抖音 WebView2 窗口注入状态桥接脚本：实时回报当前可见 `<video>` 的播放状态/进度/时长、`aweme_id`、作者/简介/封面与直播提示，支持灵动岛播放/暂停/拖动进度；关闭窗口清空状态
+- 媒体快照新增 `is_live` / `live_label`：直播内容展开面板绘制红色「直播中 · N人观看」徽标替代进度条且禁用进度拖动；快捷抖音窗口音量按 `msedgewebview2.exe` 独立音频会话调节；离屏预览新增 `media-expanded-live` / `light-media-expanded-live`（共 34 项）
+- 内部结构重构：`native` 按领域组织为 `app` / `ui` / `media`(含 `adapters` 酷狗/网易云/QQ 音乐/抖音网页端) / `lyrics` / `toast` / `settings_panel` / `platform` / `support` 目录，根目录仅保留 `mod.rs` 与 `snapshot.rs`；`media` / `ui` / `settings_panel` / `app` / `toast` / `console` 拆分职责子模块并独立测试文件；进程枚举、AUMID 匹配、文本归一化与 HTTP 下载收敛为共享 `support` 工具；预览清单集中到 `snapshot.rs`，示例程序复用同一入口
+
 ## 0.2.0
 
 - 歌词逐字/逐词卡拉 OK 高亮：KRC `<offset,duration>` 与 QRC `(start,duration)` 解析为真实词级时间片段，LRC 按行时间均匀扫描；灵动岛内歌词与独立歌词胶囊统一双色扫过效果，且解密动画期间同步渲染已唱高亮

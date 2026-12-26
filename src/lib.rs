@@ -15,8 +15,10 @@ pub mod toast_api;
 #[cfg(target_os = "windows")]
 mod console;
 
+#[cfg(target_os = "windows")]
+pub use native::render_all_previews;
 pub use native::{
-    open_quick_douyin_window, set_webview_data_dir, NativeWindow, WinxToastController,
+    open_quick_douyin_window, set_webview_data_dir, NativeWindow, VolumeState, WinxToastController,
 };
 pub use theme::{refresh_system_theme, set_theme_mode};
 
